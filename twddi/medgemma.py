@@ -1,6 +1,6 @@
 """MedGemma 用戶端（OpenAI 相容 /chat/completions：vLLM、Ollama、LM Studio、llama.cpp server 皆可）。
 
-用途（皆為輔助，結果一律再經本地藥品檔或 DrugBank 驗證）：
+用途（皆為輔助，結果一律再經本地藥品檔或交互作用資料來源驗證）：
 1. normalize_drug：中文商品名/錯字/院內簡稱 → 英文學名（本地模糊比對分數不足時才呼叫）
 2. pick_surrogate / suggest_prototype：非美國上市藥 → 藥理相近的美國上市藥
 3. translate：DDI 說明翻成繁體中文（選用）
@@ -97,12 +97,15 @@ class MedGemma:
         return {"generic_names": names, "atc": str(data.get("atc") or "").strip().upper(),
                 "confidence": data.get("confidence", 0)}
 
-    async def pick_surrogate(self, inn: str, atc: str, candidates: list[tuple[str, str]]) -> tuple[str, str] | None:
+    # missing / coverage 由轉接頭提供（DrugBank US："is not marketed in the US" / "US-marketed"）
+    async def pick_surrogate(self, inn: str, atc: str, candidates: list[tuple[str, str]],
+                             missing: str = "is not marketed in the US",
+                             coverage: str = "US-marketed") -> tuple[str, str] | None:
         listing = "\n".join(f"{i + 1}. {name} (ATC {code})" for i, (name, code) in enumerate(candidates))
         prompt = (
-            f'The drug "{inn}" (ATC {atc}) is not marketed in the US, so a US-marketed drug must stand in for it '
+            f'The drug "{inn}" (ATC {atc}) {missing}, so a {coverage} drug must stand in for it '
             "in a drug-drug interaction database lookup.\n"
-            f"Candidates (same ATC level-4 group {atc[:5]}, all US-marketed):\n{listing}\n"
+            f"Candidates (same ATC level-4 group {atc[:5]}, all {coverage}):\n{listing}\n"
             f"Choose the candidate whose pharmacology (mechanism of action, CYP/transporter pathways, "
             f"pharmacodynamic effects) is most similar to {inn}, so that its interaction profile best "
             "approximates it.\n"
@@ -113,9 +116,10 @@ class MedGemma:
             return str(data["choice"]).strip().lower(), str(data.get("reason") or "")
         return None
 
-    async def suggest_prototype(self, inn: str, atc: str) -> tuple[list[str], str]:
+    async def suggest_prototype(self, inn: str, atc: str, missing: str = "is not marketed in the US",
+                                coverage: str = "US-marketed") -> tuple[list[str], str]:
         prompt = (
-            f'The drug "{inn}" (ATC {atc or "unknown"}) is not marketed in the US. Name up to 3 US-marketed drugs '
+            f'The drug "{inn}" (ATC {atc or "unknown"}) {missing}. Name up to 3 {coverage} drugs '
             "of the same pharmacological class and mechanism (prefer the class prototype and the same ATC level-4 "
             "group) whose drug-drug interaction profile best approximates it.\n"
             'Return ONLY JSON: {"candidates": ["<English generic name>"], "reason": "<one short sentence>"}'

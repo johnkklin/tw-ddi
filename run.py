@@ -9,6 +9,7 @@ import logging  # noqa: E402
 import uvicorn  # noqa: E402
 
 from twddi.config import Settings  # noqa: E402
+from twddi.providers import check_settings  # noqa: E402
 
 if __name__ == "__main__":
     s = Settings.from_env()
@@ -16,6 +17,8 @@ if __name__ == "__main__":
     if problem := s.open_access_problem():
         # fail-closed：開放給院內網路卻沒有存取碼 → 不啟動
         sys.exit("拒絕啟動：" + problem)
+    if problem := check_settings(s):
+        sys.exit("設定錯誤：" + problem)
     ssl = {}
     if s.app_ssl_certfile and s.app_ssl_keyfile:
         ssl = {"ssl_certfile": s.app_ssl_certfile, "ssl_keyfile": s.app_ssl_keyfile}

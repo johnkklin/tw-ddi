@@ -17,7 +17,7 @@ import twddi.web
 from twddi import mock_drugbank
 from twddi.barcode import BarcodeIndex, csv_safe, csv_unsafe, parse
 from twddi.config import ROOT, Settings
-from twddi.drugbank import DrugBankClient, TokenManager
+from twddi.providers.drugbank import DrugBankProvider, TokenManager
 from twddi.cache import TTLCache
 from twddi.service import build_services
 from twddi.tw_drugs import TWDrugTable
@@ -41,13 +41,13 @@ def test_name_search_autodetect_prefers_product_concepts():
     async def go():
         svc = build_services(settings())
         try:
-            hit = await svc.db.find_ingredient("simvastatin")
-            return svc.db.name_path, hit
+            hit = await svc.provider.find_ingredient("simvastatin")
+            return svc.provider.name_path, hit
         finally:
             await svc.aclose()
 
     path, hit = run(go())
-    assert path == "/v1/product_concepts" and hit["drugbank_id"] == "DB00641"
+    assert path == "/v1/product_concepts" and hit.id == "DB00641"
 
 
 def test_name_search_autodetect_falls_back_and_region_query():
@@ -61,14 +61,14 @@ def test_name_search_autodetect_falls_back_and_region_query():
     async def go():
         svc = build_services(settings(), db_transport=httpx.MockTransport(spy))
         try:
-            hit = await svc.db.find_ingredient("warfarin")
-            dom = await svc.db.find_ingredient("domperidone")  # 非美國上市：region=us 必須查無
-            return svc.db.name_path, hit, dom
+            hit = await svc.provider.find_ingredient("warfarin")
+            dom = await svc.provider.find_ingredient("domperidone")  # 非美國上市：region=us 必須查無
+            return svc.provider.name_path, hit, dom
         finally:
             await svc.aclose()
 
     path, hit, dom = run(go())
-    assert path == "/v1/drug_names" and hit["drugbank_id"] == "DB00682" and dom is None
+    assert path == "/v1/drug_names" and hit.id == "DB00682" and dom is None
     names = [u for u in seen if u.path.endswith("/drug_names")]
     assert names and all(u.params.get("region") == "us" for u in names)
 
@@ -78,7 +78,7 @@ def test_name_search_explicit_path_style_and_total_failure():
         svc = build_services(settings(drugbank_name_search_path="/v1/{region}/drug_names"))
         bad = build_services(settings(), db_transport=mock_drugbank.transport(("product_concepts", "drug_names")))
         try:
-            ok = await svc.db.find_ingredient("metformin")
+            ok = await svc.provider.find_ingredient("metformin")
             res = await bad.checker.check([{"id": "SAMPLE001"}, {"id": "SAMPLE002"}])
             return ok, res
         finally:
@@ -86,7 +86,7 @@ def test_name_search_explicit_path_style_and_total_failure():
             await bad.aclose()
 
     ok, res = run(go())
-    assert ok["drugbank_id"] == "DB00331"
+    assert ok.id == "DB00331"
     note = res["inputs"][0]["ingredients"][0]["note"]
     assert "找不到可用的名稱搜尋端點" in note and "DRUGBANK_NAME_SEARCH_PATH" in note
 
@@ -102,7 +102,7 @@ def test_token_ttl_body_and_adaptive_margin():
     async def go():
         svc = build_services(settings(), db_transport=httpx.MockTransport(spy))
         try:
-            await svc.db.find_ingredient("amlodipine")
+            await svc.provider.find_ingredient("amlodipine")
         finally:
             await svc.aclose()
 
@@ -124,7 +124,7 @@ def test_selfcheck_reports_endpoint_and_region():
     async def go():
         svc = build_services(settings())
         try:
-            return await svc.db.selfcheck()
+            return await svc.provider.selfcheck()
         finally:
             await svc.aclose()
 
@@ -137,7 +137,7 @@ def test_selfcheck_reports_endpoint_and_region():
 def test_default_cache_does_not_persist(tmp_path):
     async def go(s):
         cache = TTLCache(s.cache_path if s.persistent_cache else None)
-        db = DrugBankClient(s, cache, transport=mock_drugbank.transport())
+        db = DrugBankProvider(s, cache, transport=mock_drugbank.transport())
         try:
             await db.find_ingredient("warfarin")
         finally:
@@ -159,7 +159,7 @@ def test_drugbank_request_count_reported():
         try:
             a = await svc.checker.check([{"id": "SAMPLE001"}, {"id": "SAMPLE002"}])
             b = await svc.checker.check([{"id": "SAMPLE001"}, {"id": "SAMPLE002"}])
-            return a["drugbank_requests"], b["drugbank_requests"]
+            return a["api_requests"], b["api_requests"]
         finally:
             await svc.aclose()
 

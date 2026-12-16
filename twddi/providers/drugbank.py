@@ -1,4 +1,4 @@
-"""DrugBank API 用戶端（伺服器端）。
+"""DrugBank 轉接頭（DDI_PROVIDER=drugbank，預設）。DrugBank 專屬的端點與欄位都集中在這個檔案。
 
 合規重點
 - API key 只放在伺服器環境變數；預設 DRUGBANK_AUTH_MODE=token：
@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import contextvars
 import json
 import logging
 import re
@@ -28,14 +27,18 @@ from typing import Any
 import httpx
 from rapidfuzz import fuzz
 
-from .cache import TTLCache
-from .config import Settings
-from .textnorm import ATC7_RE, canonical, name_variants, norm
+from ..cache import TTLCache
+from ..config import Settings
+from ..textnorm import ATC7_RE, canonical, name_variants, norm
+from .base import (DDIProvider, IngredientHit, Interaction, ProviderError, count_request, normalize_severity,
+                   parse_severity_map)
 
 log = logging.getLogger(__name__)
 
+REGION_ZH = {"us": "美國", "ca": "加拿大", "eu": "歐盟", "au": "澳洲", "jp": "日本"}
 
-class DrugBankError(RuntimeError):
+
+class DrugBankError(ProviderError):
     pass
 
 
@@ -46,9 +49,6 @@ NAME_SEARCH_CANDIDATES = (
     "/v1/{region}/product_concepts",
     "/v1/{region}/drug_names",
 )
-
-# 每次 DDI 檢查的 DrugBank 請求計數（讓介面顯示配額消耗）
-request_counter: contextvars.ContextVar[dict | None] = contextvars.ContextVar("drugbank_requests", default=None)
 
 
 def _jwt_exp(token: str) -> float | None:
@@ -69,6 +69,14 @@ def _next_link(link_header: str | None) -> str | None:
         if m:
             return m.group(1)
     return None
+
+
+def _dig(d: Any, *keys: str) -> str:
+    for k in keys:
+        if not isinstance(d, dict):
+            return ""
+        d = d.get(k)
+    return d if isinstance(d, str) else ""
 
 
 def _as_list(data: Any, keys: tuple[str, ...]) -> list:
@@ -138,10 +146,16 @@ class TokenManager:
             return tok
 
 
-class DrugBankClient:
+class DrugBankProvider(DDIProvider):
+    key = "drugbank"
+    name = "DrugBank"
+    remote = True
+    missing_phrase = "查無上市資料"
+
     def __init__(self, s: Settings, cache: TTLCache, transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.s = s
         self.cache = cache
+        self.severity_map = parse_severity_map(s.ddi_severity_map)
         self.tokens = TokenManager(s)
         self._sem = asyncio.Semaphore(max(1, s.drugbank_max_concurrency))
         self._http = httpx.AsyncClient(timeout=s.drugbank_timeout, transport=transport, follow_redirects=True)
@@ -153,6 +167,28 @@ class DrugBankClient:
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+    # ------------------------------------------------------------ 顯示用
+    @property
+    def scope(self) -> str:
+        return self.s.drugbank_region.upper()
+
+    @property
+    def coverage_phrase(self) -> str:  # type: ignore[override]
+        r = self.s.drugbank_region.lower()
+        return f"{REGION_ZH.get(r, r.upper())}上市藥"
+
+    @property
+    def mode(self) -> str:
+        return "mock" if self.s.drugbank_mock else self.s.drugbank_auth_mode
+
+    @property
+    def missing_en(self) -> str:  # type: ignore[override]
+        return f"is not marketed in the {self.scope}"
+
+    @property
+    def coverage_en(self) -> str:  # type: ignore[override]
+        return f"{self.scope}-marketed"
 
     # ---------------------------------------------------------------- core
     async def _auth_header(self) -> str:
@@ -167,9 +203,7 @@ class DrugBankClient:
         last = ""
         for attempt in range(4):
             headers = {"Accept": "application/json", "Authorization": await self._auth_header()}
-            counter = request_counter.get()
-            if counter is not None:
-                counter["n"] = counter.get("n", 0) + 1
+            count_request()
             async with self._sem:
                 try:
                     r = await self._http.request(method, url, params=params, json=json_body, headers=headers)
@@ -235,12 +269,13 @@ class DrugBankClient:
             raise DrugBankError(f"名稱搜尋失敗 HTTP {status}（{path}；請確認 DRUGBANK_NAME_SEARCH_PATH）：{str(data)[:200]}")
         return data
 
-    async def find_ingredient(self, name: str) -> dict | None:
-        """在 DrugBank（設定的區域，預設 us）找成分。找到代表該區域有上市產品。
+    async def find_ingredient(self, name: str) -> IngredientHit | None:
+        """在 DrugBank（設定的區域，預設 us）找成分。找到代表該區域有上市產品；找不到回 None。"""
+        hit = await self._find_ingredient(name)
+        return IngredientHit(**hit) if hit else None
 
-        回傳 {"drugbank_id", "name", "matched_by", "query"}；找不到回 None。
-        """
-        ck = f"ing:{self.s.drugbank_region}:{canonical(name)}"
+    async def _find_ingredient(self, name: str) -> dict | None:
+        ck = f"ing2:{self.s.drugbank_region}:{canonical(name)}"
         cached = self.cache.get(ck)
         if cached is not None:
             return cached or None
@@ -270,12 +305,12 @@ class DrugBankClient:
         # 1) 成分名完全相同（去鹽後）
         for _, ing in cands:
             if canonical(ing["name"]) == qc:
-                return {"drugbank_id": ing["drugbank_id"], "name": ing["name"], "matched_by": "exact", "query": q}
+                return {"id": ing["drugbank_id"], "name": ing["name"], "matched_by": "exact", "query": q}
         # 2) 高度相似（拼字差異）
         best = max(cands, key=lambda c: fuzz.ratio(canonical(c[1]["name"]), qc), default=None)
         if best and fuzz.ratio(canonical(best[1]["name"]), qc) >= 93:
             ing = best[1]
-            return {"drugbank_id": ing["drugbank_id"], "name": ing["name"], "matched_by": "similar", "query": q}
+            return {"id": ing["drugbank_id"], "name": ing["name"], "matched_by": "similar", "query": q}
         # 3) 同義名/品牌名：單方產品名稱含查詢字，且成分一致
         word = re.compile(rf"\b{re.escape(norm(q))}\b")
         votes: Counter = Counter()
@@ -287,7 +322,7 @@ class DrugBankClient:
         if votes:
             dbid, n = votes.most_common(1)[0]
             if n >= 1 and n >= 0.6 * sum(votes.values()):
-                return {"drugbank_id": dbid, "name": names[dbid], "matched_by": "synonym", "query": q}
+                return {"id": dbid, "name": names[dbid], "matched_by": "synonym", "query": q}
         return None
 
     async def drug_detail(self, dbid: str) -> dict | None:
@@ -304,8 +339,8 @@ class DrugBankClient:
         self.cache.set(ck, data, self.s.cache_lookup_seconds)
         return data
 
-    async def atc_codes(self, dbid: str) -> list[str]:
-        data = await self.drug_detail(dbid)
+    async def atc_codes(self, ref_id: str) -> list[str]:
+        data = await self.drug_detail(ref_id)
         found: list[str] = []
 
         def walk(x: Any, in_atc: bool) -> None:
@@ -322,7 +357,26 @@ class DrugBankClient:
         return found
 
     # ----------------------------------------------------------------- DDI
+    async def interactions(self, ids: list[str]) -> list[Interaction]:
+        return [self._to_interaction(it) for it in await self.ddi(ids)]
+
+    def _to_interaction(self, it: dict) -> Interaction:
+        """DrugBank 回傳欄位 → 統一格式。"""
+        raw_sev = str(it.get("severity") or "")
+        return Interaction(
+            a_id=_dig(it, "product_ingredient", "drugbank_id") or _dig(it, "subject_drug", "drugbank_id"),
+            b_id=_dig(it, "affected_product_ingredient", "drugbank_id") or _dig(it, "affected_drug", "drugbank_id"),
+            severity=normalize_severity(raw_sev or "unknown", self.severity_map),
+            severity_raw=raw_sev,
+            description=str(it.get("description") or ""),
+            extended_description=str(it.get("extended_description") or ""),
+            management=str(it.get("management") or ""),
+            evidence_level=str(it.get("evidence_level") or ""),
+            action=str(it.get("action") or ""),
+        )
+
     async def ddi(self, dbids: list[str]) -> list[dict]:
+        """DrugBank 原始回傳（interactions 清單）。"""
         ids = sorted(set(i for i in dbids if i))
         if len(ids) < 2:
             return []
@@ -353,7 +407,8 @@ class DrugBankClient:
 
     # ----------------------------------------------------------- selfcheck
     async def selfcheck(self) -> dict:
-        out: dict[str, Any] = {"auth_mode": self.s.drugbank_auth_mode, "base_url": self.s.drugbank_base_url}
+        out: dict[str, Any] = {"provider": self.key, "auth_mode": self.s.drugbank_auth_mode,
+                               "base_url": self.s.drugbank_base_url}
         if self.s.drugbank_auth_mode == "token":
             self.tokens.invalidate()
             await self.tokens.get(self._http)
@@ -367,14 +422,17 @@ class DrugBankClient:
         }
         a = await self.find_ingredient("simvastatin")
         b = await self.find_ingredient("amlodipine")
-        out["simvastatin"], out["amlodipine"] = a, b
+        out["simvastatin"], out["amlodipine"] = (a.to_dict() if a else None), (b.to_dict() if b else None)
         if self.s.drugbank_region.lower() == "us":
             # domperidone 未在美國上市：若仍搜得到，代表區域過濾沒有生效，「非美國上市 → 替代藥」判斷會失準
             d = await self.find_ingredient("domperidone")
             out["region_check"] = ("OK（domperidone 在 US 查無，區域過濾有效）" if not d else
                                    "警告：domperidone 在 US 搜得到，區域過濾可能沒有生效，請確認 region 參數或改用路徑式端點")
         if a and b:
-            items = await self.ddi([a["drugbank_id"], b["drugbank_id"]])
+            items = await self.ddi([a.id, b.id])
             out["ddi_count"] = len(items)
             out["ddi_sample"] = json.dumps(items[:1], ensure_ascii=False)[:1500]
         return out
+
+
+DrugBankClient = DrugBankProvider  # 舊名稱相容

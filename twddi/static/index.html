@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>藥物交互作用查詢｜台灣藥品 → DrugBank</title>
+<title>藥物交互作用查詢｜台灣藥品 DDI</title>
 <style>
   :root{
     --bg:#f5f6f8; --card:#fff; --line:#e2e5ea; --text:#1d2330; --muted:#667085; --accent:#1f5fbf;
@@ -123,7 +123,7 @@
 <header>
   <div>
     <h1>藥物交互作用查詢</h1>
-    <div class="sub">台灣藥品 → DrugBank → 台灣藥品　<span class="star">*</span> 表示以藥理相近的美國上市藥代替查詢</div>
+    <div class="sub">台灣藥品 → <span class="srcName">DrugBank</span> → 台灣藥品　<span class="star">*</span> 表示以藥理相近的<span class="srcCover">美國上市藥</span>代替查詢</div>
   </div>
   <div class="pills" id="pills"></div>
 </header>
@@ -188,7 +188,7 @@
 <div class="toasts" id="toasts"></div>
 
 <footer>
-  交互作用資料來源：DrugBank。標 <span class="star">*</span> 者為非美國上市藥品，以 ATC 前五碼相同或藥理相近之美國上市藥推估，僅供參考。
+  交互作用資料來源：<span class="srcName">DrugBank</span>。標 <span class="star">*</span> 者為在 <span class="srcLabel">DrugBank US</span> <span class="srcMissing">查無上市資料</span>的藥品，以 ATC 前五碼相同或藥理相近之<span class="srcCover">美國上市藥</span>推估，僅供參考。
   本工具為臨床決策輔助，不取代醫師與藥師的專業判斷。系統只送出藥品名稱，不傳送任何病人資料。
 </footer>
 

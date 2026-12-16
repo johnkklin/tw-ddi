@@ -1,13 +1,14 @@
-"""台灣藥品 → DrugBank 對應（含非美國上市藥的替代藥邏輯）。
+"""台灣藥品 → 交互作用資料來源（轉接頭）對應，含替代藥邏輯。
 
 流程（每個成分）：
-1. 以學名（含去鹽、INN/USAN 別名）在 DrugBank 設定區域（預設 us）搜尋 → 找到 = 直接查詢
+1. 以學名（含去鹽、INN/USAN 別名）在資料來源搜尋（DrugBank：設定區域，預設 us）→ 找到 = 直接查詢
 2. 找不到時（可選）請 MedGemma 給美國慣用名再試一次
-3. 仍找不到 = 視為未在美國上市 → 找替代藥（結果標 *）：
+3. 仍找不到 = 資料來源沒收錄（DrugBank US：未在美國上市）→ 找替代藥（結果標 *）：
    a. data/surrogates.csv 人工對照表（臨床藥師審核過的優先）
    b. ATC 前五碼同組、且在美國上市者，依 ATC 編號排序取第一個（…01 通常為該類最早/原型藥）
       SURROGATE_STRATEGY=medgemma_pick 時改由 MedGemma 在「同組美國上市候選」中挑藥理最接近者
-   c. 同組沒有候選時，請 MedGemma 建議同機轉藥，並經 DrugBank 驗證在美國上市、比對 ATC
+   c. 同組沒有候選時，請 MedGemma 建議同機轉藥，並經資料來源驗證有收錄、比對 ATC
+   SURROGATE_ON_MISSING=0 時不找替代藥，直接標示未納入檢查。
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Settings
-from .drugbank import DrugBankClient
+from .providers import DDIProvider, IngredientHit
 from .medgemma import MedGemma
 from .textnorm import ATC7_RE, canonical, has_cjk, norm, title
 from .tw_drugs import TWDrug, TWDrugTable
@@ -50,8 +51,8 @@ class ResolvedIngredient:
     atc: str = ""
     atc_source: str = ""
     status: str = "unresolved"  # direct | surrogate | unresolved
-    drugbank_id: str = ""
-    drugbank_name: str = ""
+    ref_id: str = ""  # 資料來源的 ID（DrugBank：DB00682）
+    ref_name: str = ""  # 資料來源使用的名稱
     matched_by: str = ""
     surrogate_inn: str = ""
     surrogate_atc: str = ""
@@ -115,8 +116,8 @@ def load_surrogates(path: Path) -> dict[str, tuple[str, str]]:
 
 
 class Resolver:
-    def __init__(self, s: Settings, table: TWDrugTable, db: DrugBankClient, llm: MedGemma) -> None:
-        self.s, self.table, self.db, self.llm = s, table, db, llm
+    def __init__(self, s: Settings, table: TWDrugTable, provider: DDIProvider, llm: MedGemma) -> None:
+        self.s, self.table, self.provider, self.llm = s, table, provider, llm
         self.surrogates = load_surrogates(s.surrogate_file)
         self._memo: dict[str, tuple[float, ResolvedIngredient]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
@@ -249,36 +250,39 @@ class Resolver:
         atc = self.table.atc_for_ingredient(inn)
         r.atc, r.atc_source = (atc, "台灣藥品檔") if atc else (atc_hint, "台灣藥品檔" if atc_hint else "")
         try:
-            found = await self.db.find_ingredient(inn)
+            found = await self.provider.find_ingredient(inn)
             if not found and self.llm.enabled:
                 n = await self.llm.normalize_drug(inn)
                 for g in n["generic_names"]:
                     if canonical(g) != inn:
-                        found = await self.db.find_ingredient(g)
+                        found = await self.provider.find_ingredient(g)
                         if found:
                             r.note = f"MedGemma 名稱轉換：{inn} → {g}"
                             break
                 if not r.atc and ATC7_RE.match(n["atc"] or ""):
                     r.atc, r.atc_source = n["atc"], "MedGemma 推測"
             if found:
-                r.status, r.drugbank_id, r.drugbank_name, r.matched_by = (
-                    "direct", found["drugbank_id"], found["name"], found["matched_by"])
+                r.status, r.ref_id, r.ref_name, r.matched_by = "direct", found.id, found.name, found.matched_by
                 return r
-            sub = await self.find_surrogate(inn, r.atc)
+            sub = await self.find_surrogate(inn, r.atc) if self.s.surrogate_on_missing else None
         except Exception as e:  # 單一成分失敗不影響其他藥
             log.exception("解析 %s 失敗", inn)
             r.note = f"查詢失敗：{e}"
             return r
         if sub:
             r.status = "surrogate"
-            r.drugbank_id, r.drugbank_name = sub["drugbank_id"], sub["drugbank_name"]
+            r.ref_id, r.ref_name = sub["ref_id"], sub["ref_name"]
             r.surrogate_inn, r.surrogate_atc, r.surrogate_method = sub["inn"], sub["atc"], sub["method"]
             r.surrogate_basis = sub["basis"]
             r.surrogate_confidence = SURROGATE_CONFIDENCE.get(sub["basis"], "低")
             r.note = sub.get("note", "")
         else:
-            r.note = r.note or f"DrugBank（{self.s.drugbank_region.upper()}）查無此成分，且找不到替代藥" + (
-                "" if r.atc else "（缺 ATC 碼）")
+            pv = self.provider
+            where = f"{pv.name}（{pv.scope}）" if pv.scope else pv.name
+            if not self.s.surrogate_on_missing:
+                r.note = r.note or f"{where}查無此成分（未啟用替代藥：SURROGATE_ON_MISSING=0）"
+            else:
+                r.note = r.note or f"{where}查無此成分，且找不到替代藥" + ("" if r.atc else "（缺 ATC 碼）")
         return r
 
     async def find_surrogate(self, inn: str, atc: str) -> dict | None:
@@ -286,49 +290,52 @@ class Resolver:
         # a. 人工對照表
         if inn in self.surrogates:
             dst, note = self.surrogates[inn]
-            h = await self.db.find_ingredient(dst)
+            h = await self.provider.find_ingredient(dst)
             if h:
-                return {"inn": dst, "atc": self.table.atc_for_ingredient(dst), "drugbank_id": h["drugbank_id"],
-                        "drugbank_name": h["name"], "method": "人工對照表（surrogates.csv）", "note": note,
+                return {"inn": dst, "atc": self.table.atc_for_ingredient(dst), "ref_id": h.id,
+                        "ref_name": h.name, "method": "人工對照表（surrogates.csv）", "note": note,
                         "basis": "manual"}
-            log.warning("surrogates.csv：%s → %s 在 DrugBank 查無", inn, dst)
+            log.warning("surrogates.csv：%s → %s 在 %s 查無", inn, dst, self.provider.label)
         # b. ATC 前五碼同組
         if len(atc) >= 5:
             group = [(g, c) for g, c in self.table.atc5_group(atc) if g != inn][:12]
-            hits = await asyncio.gather(*(self.db.find_ingredient(g) for g, _ in group), return_exceptions=True)
-            us = [(g, c, h) for (g, c), h in zip(group, hits) if isinstance(h, dict) and h]
+            hits = await asyncio.gather(*(self.provider.find_ingredient(g) for g, _ in group), return_exceptions=True)
+            us = [(g, c, h) for (g, c), h in zip(group, hits) if isinstance(h, IngredientHit)]
             if us:
                 if self.s.surrogate_strategy == "medgemma_pick" and self.llm.enabled and len(us) > 1:
-                    pick = await self.llm.pick_surrogate(inn, atc, [(g, c) for g, c, _ in us])
+                    pv = self.provider
+                    pick = await self.llm.pick_surrogate(inn, atc, [(g, c) for g, c, _ in us],
+                                                         missing=pv.missing_en, coverage=pv.coverage_en)
                     if pick:
                         for g, c, h in us:
                             if canonical(pick[0]) == g:
-                                return {"inn": g, "atc": c, "drugbank_id": h["drugbank_id"], "drugbank_name": h["name"],
+                                return {"inn": g, "atc": c, "ref_id": h.id, "ref_name": h.name,
                                         "method": f"ATC 前五碼 {atc[:5]} 同組，MedGemma 依藥理挑選：{pick[1]}",
                                         "basis": "atc_ai"}
                 g, c, h = us[0]
-                return {"inn": g, "atc": c, "drugbank_id": h["drugbank_id"], "drugbank_name": h["name"],
-                        "method": f"ATC 前五碼 {atc[:5]} 同組中編號最小的美國上市藥（通常為該類原型藥）",
+                return {"inn": g, "atc": c, "ref_id": h.id, "ref_name": h.name,
+                        "method": f"ATC 前五碼 {atc[:5]} 同組中編號最小的{self.provider.coverage_phrase}（通常為該類原型藥）",
                         "basis": "atc"}
-        # c. MedGemma 建議 + DrugBank 驗證
+        # c. MedGemma 建議 + 資料來源驗證
         if self.llm.enabled:
-            cands, reason = await self.llm.suggest_prototype(inn, atc)
+            cands, reason = await self.llm.suggest_prototype(inn, atc, missing=self.provider.missing_en,
+                                                             coverage=self.provider.coverage_en)
             for c in cands:
                 if canonical(c) == inn:
                     continue
-                h = await self.db.find_ingredient(c)
+                h = await self.provider.find_ingredient(c)
                 if not h:
                     continue
                 catc = self.table.atc_for_ingredient(c)
                 if not catc:
                     try:
-                        codes = await self.db.atc_codes(h["drugbank_id"])
+                        codes = await self.provider.atc_codes(h.id)
                         catc = codes[0] if codes else ""
                     except Exception:
                         catc = ""
                 same = bool(atc and catc and catc[:5] == atc[:5])
                 method = ("MedGemma 建議（ATC 前五碼相同）" if same
                           else "MedGemma 建議之藥理相近藥（ATC 前五碼不同或未知，請特別確認）")
-                return {"inn": canonical(c), "atc": catc, "drugbank_id": h["drugbank_id"], "drugbank_name": h["name"],
+                return {"inn": canonical(c), "atc": catc, "ref_id": h.id, "ref_name": h.name,
                         "method": method + (f"：{reason}" if reason else ""), "basis": "ai_same_atc" if same else "ai"}
         return None

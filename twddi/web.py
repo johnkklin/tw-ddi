@@ -121,8 +121,8 @@ def build_app(settings: Settings | None = None, **transports) -> FastAPI:
     async def lifespan(app: FastAPI):
         holder["svc"] = build_services(s, **transports)
         svc = holder["svc"]
-        log.info("台灣藥品檔 %d 筆（含條碼 %d）；條碼學習對照 %d；DrugBank=%s；MedGemma=%s", len(svc.table),
-                 svc.table.gtin_count, len(svc.barcodes), "MOCK" if s.drugbank_mock else s.drugbank_auth_mode,
+        log.info("台灣藥品檔 %d 筆（含條碼 %d）；條碼學習對照 %d；交互作用資料來源=%s（%s）；MedGemma=%s",
+                 len(svc.table), svc.table.gtin_count, len(svc.barcodes), svc.provider.label, svc.provider.mode,
                  s.medgemma_enabled)
         yield
         await svc.aclose()
@@ -179,8 +179,7 @@ def build_app(settings: Settings | None = None, **transports) -> FastAPI:
             "tw_drugs": len(svc.table),
             "tw_drugs_with_barcode": svc.table.gtin_count,
             "learned_barcodes": len(svc.barcodes),
-            "drugbank": "mock" if s.drugbank_mock else s.drugbank_auth_mode,
-            "region": s.drugbank_region.upper(),
+            "provider": svc.provider.info(),
             "medgemma": s.medgemma_enabled,
             "surrogate_strategy": s.surrogate_strategy,
             "manual_surrogates": len(svc.resolver.surrogates),

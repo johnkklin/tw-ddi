@@ -84,7 +84,7 @@ def test_direct_surrogate_and_mapping_back():
     assert dom["status"] == "surrogate" and dom["surrogate_inn"] == "metoclopramide" and dom["surrogate_atc"] == "A03FA01"
     assert by_q["吐納麥"]["label"].endswith("*")
     assert by_q["膠保"]["ingredients"][0]["surrogate_inn"] == "sucralfate"
-    assert by_q["伯基"]["ingredients"][0]["drugbank_name"] == "Acetylsalicylic acid"  # aspirin 別名
+    assert by_q["伯基"]["ingredients"][0]["ref_name"] == "Acetylsalicylic acid"  # aspirin 別名
     sev = [r["severity"] for r in res["interactions"]]
     assert sev == sorted(sev, key=lambda s: {"major": 0, "moderate": 1, "minor": 2}[s])
     rebam = [r for r in res["interactions"] if "Sucralfate" in r["description"]][0]
@@ -116,16 +116,16 @@ def test_token_refresh_on_401():
     async def go():
         svc = build_services(settings())
         try:
-            await svc.db.find_ingredient("warfarin")
+            await svc.provider.find_ingredient("warfarin")
             before = mock_drugbank.stats["token_requests"]
-            svc.db.tokens._token, svc.db.tokens._exp = "revoked-token", 9e12  # 模擬 token 被撤銷
-            hit = await svc.db.find_ingredient("metformin")
+            svc.provider.tokens._token, svc.provider.tokens._exp = "revoked-token", 9e12  # 模擬 token 被撤銷
+            hit = await svc.provider.find_ingredient("metformin")
             return before, mock_drugbank.stats["token_requests"], hit
         finally:
             await svc.aclose()
 
     before, after, hit = run(go())
-    assert hit["drugbank_id"] == "DB00331"
+    assert hit.id == "DB00331"
     assert after == before + 1
 
 
@@ -151,7 +151,7 @@ def test_medgemma_paths():
 def test_web_api_and_access_key():
     app = build_app(settings(app_access_key="secret"))
     with TestClient(app) as c:
-        assert c.get("/api/health").json()["drugbank"] == "mock"
+        assert c.get("/api/health").json()["provider"]["mode"] == "mock"
         assert c.get("/api/search", params={"q": "脈優"}).status_code == 401
         h = {"X-Access-Key": "secret"}
         r = c.get("/api/search", params={"q": "脈優"}, headers=h).json()["results"]

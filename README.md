@@ -4,6 +4,9 @@
 → 轉成 DrugBank 的成分 ID → 查交互作用 → 結果翻回台灣品名。
 沒有在美國上市的藥，用 ATC 前五碼同組的原型藥代替查詢，結果標 **\***。
 
+交互作用資料來源可以切換（預設 DrugBank；也可用院內 DDI 資料表或自訂轉接頭），
+見[切換交互作用資料來源](#切換交互作用資料來源)。
+
 ![查詢結果畫面（模擬資料）](docs/screenshot.png)
 
 ## 網頁還是 Python？
@@ -123,7 +126,7 @@ python -m twddi.cli --selfcheck
      - 網頁會在查詢前列出這些項目請您確認；API/命令列結果則在「注意」最前面列出「請確認對應」。
    - 結果的「藥品對應明細」表會列出每筆的對應方式與分數（代碼完全相同／名稱開頭相符／模糊比對／AI…）。
    - 複方會拆成每個成分分別查。
-2. **成分 → DrugBank**
+2. **成分 → DrugBank**（以預設的 DrugBank 為例；其他資料來源見[切換交互作用資料來源](#切換交互作用資料來源)）
    - 用 DrugBank 的 `us` 區域名稱搜尋，並自動試：
      - 去鹽名稱（amlodipine besylate → amlodipine）
      - 英式/美式別名（paracetamol ↔ acetaminophen、aspirin ↔ acetylsalicylic acid…）
@@ -159,6 +162,122 @@ python -m twddi.cli --selfcheck
 > ATC 規則是近似法。同組的藥機轉不一定相同，例如 mosapride（5-HT4）和 metoclopramide（D2 拮抗）。
 > 遇到這種情況，請在 `surrogates.csv` 指定更適合的替代藥。
 > 標 \* 的結果只能當作參考。
+
+## 切換交互作用資料來源
+
+台灣藥品檔、模糊搜尋、條碼、MedGemma、替代藥規則和網頁都不綁定 DrugBank。
+跟交互作用資料庫溝通的部分集中在「轉接頭」（`twddi/providers/`）。
+換資料來源只要改 `.env` 的 `DDI_PROVIDER`，網頁與命令列上的來源名稱、註腳文字會跟著改。
+
+| `DDI_PROVIDER` | 資料來源 | 說明 |
+|---|---|---|
+| `drugbank`（預設） | DrugBank API | 上面「合規設計」說明的 token 驗證、端點自動偵測 |
+| `table` | 本地交互作用資料表（CSV/XLSX） | 院內 HIS 匯出的 DDI 表、您有授權的資料庫檔；不連外網、不耗配額 |
+| `模組:類別` | 自訂轉接頭 | 例如 `his_adapter:HISProvider`，寫法見下方 |
+
+命令列可臨時切換：`python -m twddi.cli --provider table …`。
+設定有誤時（名稱打錯、找不到資料表、分級對照寫錯），`run.py` 與命令列會直接顯示「設定錯誤」並拒絕啟動，不會默默改用別的來源。
+
+### 本地交互作用資料表（`DDI_PROVIDER=table`）
+
+```bash
+DDI_PROVIDER=table DDI_TABLE_FILES=data/ddi_table_sample.csv python -m twddi.cli 脈優 素果 吐納麥 伯基 可化凝
+```
+
+`data/ddi_table_sample.csv` 是示範表（內容標 [示範]，不可臨床使用）。
+正式使用請換成院內 HIS 匯出，或您有授權的交互作用資料庫檔。
+商用 DDI 資料庫匯出成表格前，請先確認授權允許這樣使用；本程式不附任何第三方交互作用資料。
+
+每列一組「藥 A、藥 B」，欄名自動辨識（大小寫、空白、底線不拘；`#` 開頭的列當註解）：
+
+| 用途 | 可辨識的欄名（任一） |
+|---|---|
+| 藥 A（必要） | `drug_a`、`ingredient_a`、`drug1`、`藥品A`、`成分A`、`成份A`、`藥物A` |
+| 藥 B（必要） | `drug_b`、`ingredient_b`、`drug2`、`藥品B`、`成分B`、`成份B`、`藥物B` |
+| 嚴重度 | `severity`、`level`、`嚴重度`、`嚴重程度`、`等級`、`分級` |
+| 說明 | `description`、`interaction`、`summary`、`說明`、`交互作用`、`交互作用說明` |
+| 處置 | `management`、`recommendation`、`處置`、`建議`、`處置建議` |
+| 證據 | `evidence_level`、`evidence`、`documentation`、`證據等級`、`證據` |
+| 詳細說明 | `extended_description`、`details`、`詳細說明` |
+
+- 藥名請用**成分學名（英文）**。比對時會去鹽、統一英美拼字與別名，例如 `aspirin` 與 `acetylsalicylic acid` 視為同一成分。
+- 可以放多個檔（`DDI_TABLE_FILES=a.csv,b.xlsx`），會合併使用。
+- 缺藥名的列會略過；`--selfcheck` 會列出略過了哪幾列。
+- `DDI_TABLE_NAME` 是畫面上顯示的來源名稱，例如 `院內DDI表`。
+
+### 嚴重度對照（`DDI_SEVERITY_MAP`）
+
+各資料來源的分級不同。程式內部統一成 重大／中度／輕微／未分級（major／moderate／minor／unknown）。
+預設對照如下（大小寫不拘）：
+
+| 原始分級 | 統一成 |
+|---|---|
+| major、contraindicated、severe、serious、high、禁忌、重大、嚴重 | 重大 |
+| moderate、medium、中度、中等 | 中度 |
+| minor、low、輕微、輕度 | 輕微 |
+| 其他 | 未分級 |
+
+其他分級制度請自行設定，例如 A/B/C/D/X 制：
+
+```
+DDI_SEVERITY_MAP=X=major,D=major,C=moderate,B=minor,A=minor
+```
+
+**這是臨床判斷，請由您或藥劑部決定**。例如「禁忌」預設歸到「重大」，兩者處置意義並不完全相同。
+原始分級和統一分級不同時，結果卡片會另外顯示「原始分級 X」。
+`--selfcheck` 會列出資料表裡出現的每種分級、各幾筆、對到哪一級；沒設定對照的分級會出現在 `severity_warning`。
+
+### 「未收錄」與替代藥（`SURROGATE_ON_MISSING`）
+
+- DrugBank US 查不到，代表「未在美國上市」，所以用 ATC 同組的美國上市藥代替查詢（標 \*）。
+- 本地資料表查不到，代表「資料表從沒出現過這個成分」。替代藥會從「資料表有收錄的藥」裡找。
+
+**注意**：許多院內 DDI 表只列「有交互作用」的組合。
+這時查不到常常代表「沒有已知交互作用」，而不是「資料表沒收這個藥」。
+用替代藥查反而可能報出原藥沒有的交互作用。
+這種資料表建議設 `SURROGATE_ON_MISSING=0`：
+查不到的藥會列在「無法對應」，並註明未啟用替代藥，不會用別的藥代替。
+
+### 自訂轉接頭
+
+要接院內 HIS 或其他 DDI API：
+
+1. 寫一個類別，繼承 `twddi.providers.base.DDIProvider`。
+2. 實作兩個方法，把那家的回傳欄位翻成統一格式。主流程只認這個格式：
+
+```python
+# his_adapter.py（放在 run.py 同一層）
+from twddi.providers.base import DDIProvider, IngredientHit, Interaction, count_request, normalize_severity
+
+
+class HISProvider(DDIProvider):
+    key = "his"
+    name = "院內 HIS"                     # 畫面上的來源名稱
+    remote = True                         # 會呼叫外部服務 → 結果顯示請求次數
+    missing_phrase = "未收錄"              # 註腳：「在 院內 HIS 未收錄」
+    coverage_phrase = "院內 HIS 有收錄的藥"  # 替代藥的範圍
+
+    def __init__(self, s, cache, transport=None):
+        self.s = s
+
+    async def find_ingredient(self, name):
+        count_request()  # 每送出一個外部請求呼叫一次
+        ...              # 查到：return IngredientHit(id="HIS 的成分代碼", name="Warfarin")
+        return None      # 查不到：主流程依 SURROGATE_ON_MISSING 找替代藥（標 *）
+
+    async def interactions(self, ids):
+        count_request()
+        ...              # 對每一筆回傳：
+        return [Interaction(a_id="…", b_id="…", severity=normalize_severity("X"), severity_raw="X",
+                            description="…", management="…")]
+```
+
+3. 在 `.env` 設 `DDI_PROVIDER=his_adapter:HISProvider`。
+   也可以登記到 `twddi/providers/__init__.py` 的 `REGISTRY`，改用短名稱。
+4. 可選：`atc_codes(id)`、`selfcheck()`、`aclose()`。
+
+`tests/test_providers.py` 裡的 `FakeHISProvider` 是可以直接執行的完整範例。
+同一份測試也用來確認每個轉接頭都符合同一套規格（`test_provider_contract`）。
 
 ## 條碼輸入（條碼槍、手機、POS）
 
@@ -274,6 +393,7 @@ pip install pytest && python -m pytest -q
 - token 被撤銷後自動重換、token ttl、短效 token 的換發時機
 - 名稱搜尋端點自動偵測與退路、區域過濾檢查
 - 預設不寫磁碟快取、DrugBank 請求計數
+- 資料來源轉接頭：DrugBank 與本地資料表符合同一套規格、切換來源後結果不變、中文欄名與別名、嚴重度對照、不找替代藥模式、自訂轉接頭（模組:類別）、設定錯誤時拒絕啟動
 - 存取碼、cookie 登入、未設存取碼只准本機、run.py 拒絕啟動、節流、長度上限、CSP、/api/docs 預設關閉
 - 自動對應的確認規則、替代藥依據與信心等級
 - 條碼解析（EAN、GS1 DataMatrix、藥袋多代碼）、學習、CSV 公式注入防護、配對通道
@@ -283,9 +403,13 @@ pip install pytest && python -m pytest -q
 ```
 run.py                 啟動網頁
 twddi/config.py        設定（.env）
-twddi/drugbank.py      DrugBank 用戶端：token 換發、重試、快取、DDI
+twddi/providers/       交互作用資料來源轉接頭（DDI_PROVIDER 切換）
+  base.py              統一格式（IngredientHit、Interaction）、嚴重度對照、轉接頭介面
+  drugbank.py          DrugBank：token 換發、重試、快取、端點偵測、DDI
+  table.py             本地交互作用資料表（CSV/XLSX）
+  __init__.py          登記處、設定檢查
 twddi/tw_drugs.py      台灣藥品檔載入 + 本地模糊搜尋
-twddi/resolver.py      台灣藥品 → DrugBank、替代藥邏輯
+twddi/resolver.py      台灣藥品 → 資料來源成分、替代藥邏輯
 twddi/service.py       DDI 主流程、結果翻回台灣品名、警示
 twddi/medgemma.py      MedGemma 用戶端
 twddi/web.py           FastAPI（/api/search、/api/ddi、/api/barcode、/api/scan/…）
@@ -298,5 +422,6 @@ twddi/static/vendor/   條碼辨識引擎 zxing-wasm（MIT，已內附，不需�
 tools/serial_bridge.py 序列埠條碼槍 → 配對通道
 twddi/cli.py           命令列
 twddi/mock_drugbank.py 模擬 DrugBank（測試/展示）
-data/                  台灣藥品示範檔、人工替代藥對照表
+data/                  台灣藥品示範檔、人工替代藥對照表、交互作用示範表（ddi_table_sample.csv）
+tests/                 自動測試（test_providers.py 含自訂轉接頭範例）
 ```

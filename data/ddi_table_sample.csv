@@ -1,0 +1,9 @@
+# 示範資料：僅供展示「本地交互作用資料表」轉接頭（DDI_PROVIDER=table），內容不可作臨床判讀
+# 正式使用請換成院內 HIS 匯出或您有授權的交互作用資料庫檔；欄名對照見 twddi/providers/table.py
+drug_a,drug_b,severity,description,management,evidence_level
+Amlodipine,Simvastatin,moderate,[示範] Amlodipine 可能升高 Simvastatin 血中濃度。,[示範] 限制 Simvastatin 劑量並監測肌肉症狀。,示範
+Amlodipine,Atorvastatin,minor,[示範] Amlodipine 可能輕微升高 Atorvastatin 血中濃度。,[示範] 一般不需調整。,示範
+Omeprazole,Clopidogrel,major,[示範] Omeprazole 可能降低 Clopidogrel 的抗血小板效果。,[示範] 考慮改用其他 PPI。,示範
+Aspirin,Warfarin,major,[示範] Aspirin 與 Warfarin 併用增加出血風險。,[示範] 監測出血徵象與 INR。,示範
+Sucralfate,Warfarin,moderate,[示範] Sucralfate 可能降低 Warfarin 吸收。,[示範] 間隔 2 小時以上服用。,示範
+Metoclopramide,Aspirin,minor,[示範] Metoclopramide 可能加快 Aspirin 吸收。,[示範] 臨床意義通常有限。,示範

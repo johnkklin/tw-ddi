@@ -42,8 +42,12 @@ async function api(path, opts={}){
 async function loadHealth(){
   try {
     const h = state.health = await api("/api/health");
+    const p = h.provider, MODE = { mock: "模擬資料", token: "Token 驗證", key: "API key", table: `${p.rows ?? ""} 組` };
+    // 資料來源名稱依 DDI_PROVIDER 顯示（textContent，不經 innerHTML）
+    for (const [cls, v] of [["srcName", p.name], ["srcLabel", p.label], ["srcMissing", p.missing_phrase], ["srcCover", p.coverage_phrase]])
+      document.querySelectorAll("." + cls).forEach(el => { el.textContent = v; });
     $("#pills").innerHTML = [
-      `<span class="pill ${h.drugbank==="mock"?"off":"ok"}">DrugBank ${h.drugbank==="mock"?"模擬資料":h.drugbank==="token"?"Token 驗證":"API key"} · ${esc(h.region)}</span>`,
+      `<span class="pill ${p.mode==="mock"?"off":"ok"}">${esc(p.name)} ${esc(MODE[p.mode] ?? p.mode)}${p.scope ? " · " + esc(p.scope) : ""}</span>`,
       `<span class="pill ${h.medgemma?"ok":"off"}">MedGemma ${h.medgemma?"已連線設定":"未啟用"}</span>`,
       `<span class="pill">台灣藥品 ${h.tw_drugs.toLocaleString()} 筆</span>`,
     ].join("");
@@ -196,19 +200,21 @@ function annot(s){
 }
 function pairSide(x){
   const star = x.surrogate ? '<span class="star">*</span>' : "";
-  return `${esc(x.tw_short)}${star} <span class="en">(${esc(x.ingredient)}${x.surrogate ? ` → ${esc(x.drugbank_name)}，替代信心${esc(x.surrogate_confidence || "低")}` : ""})</span>`;
+  return `${esc(x.tw_short)}${star} <span class="en">(${esc(x.ingredient)}${x.surrogate ? ` → ${esc(x.ref_name)}，替代信心${esc(x.surrogate_confidence || "低")}` : ""})</span>`;
 }
 function renderOut(res){
-  const c = res.counts || {}, n = res.interactions.length;
+  const c = res.counts || {}, n = res.interactions.length, pv = res.provider || {};
   let h = `<div class="summary">
     ${["major","moderate","minor"].map(k => `<span class="count sev-${k}">${SEV[k]} ${c[k]||0}</span>`).join("")}
-    ${n === 0 ? '<span class="count sev-unknown">DrugBank 未列出交互作用</span>' : ""}
-    <span class="src">${esc(res.source)} · ${esc(res.region)} · DrugBank 請求 ${Number(res.drugbank_requests) || 0} 次 · ${Number(res.timing_ms.total) || 0} ms</span></div>`;
+    ${n === 0 ? `<span class="count sev-unknown">${esc(pv.name)} 未列出交互作用</span>` : ""}
+    <span class="src">${[esc(res.source), esc(res.region), pv.remote ? `API 請求 ${Number(res.api_requests) || 0} 次` : "",
+      `${Number(res.timing_ms.total) || 0} ms`].filter(Boolean).join(" · ")}</span></div>`;
   if (res.errors.length) h += `<div class="box err"><b>錯誤</b><ul>${res.errors.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>`;
   if (res.warnings.length) h += `<div class="box warn"><b>注意</b><ul>${res.warnings.map(x => `<li>${esc(x)}</li>`).join("")}</ul></div>`;
   h += res.interactions.map(r => `
     <div class="ix ${esc(r.severity)}">
       <div class="hd"><span class="badge sev-${SEV[r.severity] ? esc(r.severity) : "unknown"}">${esc(r.severity_zh)}</span>
+        ${r.severity_raw && r.severity_raw.toLowerCase() !== r.severity ? `<span class="ev">原始分級 ${esc(r.severity_raw)}</span>` : ""}
         <span class="pair">${pairSide(r.a)} ↔ ${pairSide(r.b)}</span></div>
       <p class="desc">${annot(r.description_annotated)}</p>
       ${r.description_zh ? `<p class="zh">${esc(r.description_zh)}</p>` : ""}
@@ -222,13 +228,13 @@ function renderOut(res){
     (inp.confirm ? '<span class="tag low">請確認</span>' : inp.confirmed ? '<span class="tag">已確認</span>' : "");
   const open = res.inputs.some(i => i.confirm || i.ingredients.some(g => g.status !== "direct"));
   h += `<details ${open ? "open" : ""}><summary>藥品對應明細</summary>
-    <table><thead><tr><th>台灣品名</th><th class="how">對應方式</th><th>成分</th><th>ATC</th><th>DrugBank</th><th>狀態</th></tr></thead><tbody>
+    <table><thead><tr><th>台灣品名</th><th class="how">對應方式</th><th>成分</th><th>ATC</th><th>${esc(pv.name)}</th><th>狀態</th></tr></thead><tbody>
     ${res.inputs.flatMap(inp => (inp.ingredients.length ? inp.ingredients : [null]).map((g, j) => `<tr>
       <td>${j ? "" : esc(inp.tw ? inp.tw.label : inp.label) + (inp.tw && inp.query !== inp.tw.label ? `<div class="en">輸入：${esc(inp.query)}</div>` : "")}</td>
       <td class="how">${j ? "" : how(inp)}</td>
       <td>${g ? esc(g.display) : "—"}</td>
       <td class="meta">${g ? esc(g.atc) + (g.status === "surrogate" ? `<div>→ ${esc(g.surrogate_atc || "未知")}</div>` : "") : ""}</td>
-      <td class="meta">${g && g.drugbank_id ? esc(g.drugbank_name) + " " + esc(g.drugbank_id) : "—"}</td>
+      <td class="meta">${g && g.ref_id ? esc(g.ref_name) + (g.ref_id.toLowerCase() !== g.ref_name.toLowerCase() ? " " + esc(g.ref_id) : "") : "—"}</td>
       <td class="st st-${g ? esc(g.status) : "unresolved"}" title="${g ? esc(g.surrogate_method || g.note) : ""}">${g ? esc(ST[g.status] || g.status) : "找不到"}${
         g && g.status === "surrogate" ? `<div class="en">${esc(g.surrogate_basis_zh)}・信心${esc(g.surrogate_confidence)}</div>` : ""}</td></tr>`)).join("")}
     </tbody></table></details>`;

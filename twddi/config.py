@@ -55,8 +55,25 @@ def _path(name: str, default: str) -> Path:
     return p if p.is_absolute() else ROOT / p
 
 
+def _paths(name: str, default: str = "") -> list[Path]:
+    out = []
+    for f in _env(name, default).split(","):
+        f = f.strip()
+        if f:
+            p = Path(f)
+            out.append(p if p.is_absolute() else ROOT / p)
+    return out
+
+
 @dataclass
 class Settings:
+    # ---- 交互作用資料來源（轉接頭）----
+    # drugbank：DrugBank Clinical API（預設）；table：本地交互作用資料表（院內 HIS 匯出、下載的資料庫檔）
+    ddi_provider: str = "drugbank"
+    ddi_table_files: list[Path] = field(default_factory=list)  # DDI_PROVIDER=table 時的 CSV/XLSX
+    ddi_table_name: str = "本地 DDI 資料表"  # 網頁與註腳顯示的資料來源名稱
+    ddi_severity_map: str = ""  # 原始分級 → major/moderate/minor/unknown，例如 "X=major,D=major,C=moderate"
+
     # ---- DrugBank ----
     drugbank_api_key: str = ""
     drugbank_base_url: str = "https://api.drugbank.com"
@@ -98,6 +115,9 @@ class Settings:
     # atc_first：ATC 前五碼同組中編號最小（通常為該類原型藥）且在美國上市者
     # medgemma_pick：同組美國上市候選中，由 MedGemma 挑藥理最接近者（仍限定同組）
     surrogate_strategy: str = "atc_first"
+    # 資料來源查無某成分時是否找替代藥（標 *）。本地交互作用表「沒出現」也可能代表「沒有已知交互作用」，
+    # 這種資料來源可設 0：查無即標示未納入檢查
+    surrogate_on_missing: bool = True
     barcode_file: Path = field(default_factory=lambda: ROOT / "data" / "barcodes.csv")  # 條碼學習對照（自動新增）
     fuzzy_auto_accept: int = 88  # 本地模糊比對分數 ≥ 此值直接採用
     fuzzy_min_score: int = 70  # 低於此值視為找不到
@@ -120,7 +140,8 @@ class Settings:
 
     @property
     def persistent_cache(self) -> bool:
-        return not self.drugbank_mock and (self.cache_lookup_seconds > 0 or self.cache_ddi_seconds > 0)
+        return (self.ddi_provider.strip().lower() == "drugbank" and not self.drugbank_mock
+                and (self.cache_lookup_seconds > 0 or self.cache_ddi_seconds > 0))
 
     def open_access_problem(self) -> str:
         """非本機開放且未設存取碼時回傳說明（fail-closed 用）；沒問題回空字串。"""
@@ -133,14 +154,11 @@ class Settings:
     @classmethod
     def from_env(cls) -> "Settings":
         load_dotenv()
-        files = _env("TW_DRUG_FILES", "data/tw_drugs_sample.csv")
-        tw_files = []
-        for f in files.split(","):
-            f = f.strip()
-            if f:
-                p = Path(f)
-                tw_files.append(p if p.is_absolute() else ROOT / p)
         return cls(
+            ddi_provider=_env("DDI_PROVIDER", "drugbank"),  # 不轉小寫：自訂的 模組:類別 大小寫有意義
+            ddi_table_files=_paths("DDI_TABLE_FILES"),
+            ddi_table_name=_env("DDI_TABLE_NAME", "本地 DDI 資料表"),
+            ddi_severity_map=_env("DDI_SEVERITY_MAP"),
             drugbank_api_key=_env("DRUGBANK_API_KEY"),
             drugbank_base_url=_env("DRUGBANK_BASE_URL", "https://api.drugbank.com").rstrip("/"),
             drugbank_region=_env("DRUGBANK_REGION", "us"),
@@ -165,9 +183,10 @@ class Settings:
             medgemma_model=_env("MEDGEMMA_MODEL", "medgemma"),
             medgemma_api_key=_env("MEDGEMMA_API_KEY"),
             medgemma_timeout=_int("MEDGEMMA_TIMEOUT", 60),
-            tw_drug_files=tw_files,
+            tw_drug_files=_paths("TW_DRUG_FILES", "data/tw_drugs_sample.csv"),
             surrogate_file=_path("SURROGATE_FILE", "data/surrogates.csv"),
             surrogate_strategy=_env("SURROGATE_STRATEGY", "atc_first").lower(),
+            surrogate_on_missing=_bool("SURROGATE_ON_MISSING", True),
             barcode_file=_path("BARCODE_FILE", "data/barcodes.csv"),
             fuzzy_auto_accept=_int("FUZZY_AUTO_ACCEPT", 88),
             fuzzy_min_score=_int("FUZZY_MIN_SCORE", 70),
