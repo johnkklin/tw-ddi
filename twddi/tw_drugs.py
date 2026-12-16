@@ -241,30 +241,36 @@ class TWDrugTable:
         return exact or hits
 
     def search(self, q: str, limit: int = 12) -> list[tuple[TWDrug, float]]:
+        return [(d, sc) for d, sc, _ in self.search_detailed(q, limit)]
+
+    def search_detailed(self, q: str, limit: int = 12) -> list[tuple[TWDrug, float, str]]:
+        """回傳 (藥品, 分數, 比對方式)；比對方式：code / prefix / substring / fuzzy。"""
         qn = norm(q)
         if not qn or not self.drugs:
             return []
         scores: dict[int, float] = {}
+        kinds: dict[int, str] = {}
 
-        def bump(i: int, s: float) -> None:
+        def bump(i: int, s: float, kind: str) -> None:
             if s > scores.get(i, 0):
                 scores[i] = s
+                kinds[i] = kind
 
         cjk = has_cjk(qn)
         # 1) 代碼完全相同、字串包含（最快、最可靠）
         for i, d in enumerate(self.drugs):
             if qn == d.code.lower():
-                bump(i, 100)
+                bump(i, 100, "code")
             elif cjk:
                 if qn in d.key_zh:
-                    bump(i, 96 if d.key_zh.startswith(qn) else 93)
+                    bump(i, *((96, "prefix") if d.key_zh.startswith(qn) else (93, "substring")))
             else:
                 if d.key_en and d.key_en.startswith(qn):
-                    bump(i, 97)
+                    bump(i, 97, "prefix")
                 elif any(ing.startswith(qn) for ing in d.ingredients):
-                    bump(i, 95)
+                    bump(i, 95, "prefix")
                 elif len(qn) >= 3 and qn in d.key_lat:
-                    bump(i, 90)
+                    bump(i, 90, "substring")
         # 2) 模糊比對（錯字、少字、順序不同）
         if len(scores) < limit and 100 not in scores.values():
             if cjk:
@@ -275,9 +281,9 @@ class TWDrugTable:
                           (self._keys_lat, fuzz.WRatio, 85.0)]
             for keys, scorer, cap in passes:
                 for _, s, i in process.extract(qn, keys, scorer=scorer, limit=limit * 4, score_cutoff=55):
-                    bump(i, min(float(s), cap))
+                    bump(i, min(float(s), cap), "fuzzy")
         ranked = sorted(
             scores.items(),
             key=lambda kv: (-kv[1], len(self.drugs[kv[0]].ingredients), len(self.drugs[kv[0]].label)),
         )
-        return [(self.drugs[i], round(s, 1)) for i, s in ranked[:limit]]
+        return [(self.drugs[i], round(s, 1), kinds[i]) for i, s in ranked[:limit]]

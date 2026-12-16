@@ -23,6 +23,17 @@ def load_dotenv(path: Path = ROOT / ".env") -> None:
         os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
 
 
+def is_loopback(host: str) -> bool:
+    import ipaddress
+    host = (host or "").strip("[]")
+    if host in ("localhost", ""):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
@@ -54,9 +65,12 @@ class Settings:
     # key  ：直接以 API key 呼叫（僅限伺服器端）
     drugbank_auth_mode: str = "token"
     drugbank_token_path: str = "/v1/tokens"
-    drugbank_token_ttl: str = ""  # 空白 = 使用 DrugBank 預設；單位依官方文件
+    drugbank_token_ttl: str = "12"  # 官方範例 {"ttl": 12}（小時）；空白 = 不送 ttl，用 DrugBank 預設
     drugbank_token_reuse_seconds: int = 3000  # token 無法解析到期時間時的重用秒數
-    drugbank_name_search_path: str = "/v1/{region}/drug_names"
+    # auto：依序試 /v1/product_concepts、/v1/drug_names（region 以 query 參數傳），
+    #       再試路徑式 /v1/{region}/product_concepts、/v1/{region}/drug_names，用第一個成功的
+    # 指定路徑：含 {region} = 路徑式；否則以 ?region= 傳區域（DRUGBANK_REGION 空白則不送）
+    drugbank_name_search_path: str = "auto"
     drugbank_name_fuzzy: bool = False
     drugbank_ddi_path: str = "/v1/ddi"
     drugbank_ddi_method: str = "GET"  # GET (?drugbank_id=a,b,c) 或 POST ({"drugbank_id": [...]})
@@ -66,10 +80,11 @@ class Settings:
     drugbank_timeout: int = 20
     drugbank_mock: bool = False
 
-    # ---- 快取（請依您的 DrugBank 授權條款調整）----
+    # ---- 快取（DrugBank 條款限制以 API 結果建立資料庫；預設不落地，確認授權後再開）----
     cache_path: Path = field(default_factory=lambda: ROOT / "cache" / "twddi.sqlite")
-    cache_lookup_seconds: int = 7 * 86400  # 名稱→DrugBank ID、ATC 查詢
+    cache_lookup_seconds: int = 0  # 名稱→DrugBank ID、ATC 查詢寫入 SQLite 的秒數；0 = 不寫檔
     cache_ddi_seconds: int = 0  # DDI 結果；0 = 不快取
+    memo_seconds: int = 3600  # 程序記憶體內的成分解析暫存（重啟即消失），避免同一成分短時間內重複查詢
 
     # ---- MedGemma（OpenAI 相容 /v1/chat/completions：vLLM、Ollama、LM Studio、llama.cpp）----
     medgemma_base_url: str = ""  # 例：http://localhost:11434/v1
@@ -90,7 +105,11 @@ class Settings:
     # ---- Web ----
     app_host: str = "127.0.0.1"
     app_port: int = 8000
-    app_access_key: str = ""  # 設定後，/api/* 需帶 X-Access-Key
+    app_access_key: str = ""  # 設定後，/api/* 需存取碼；APP_HOST 非本機時必填（fail-closed）
+    app_allow_open: bool = False  # 明知風險仍要「非本機、無存取碼」開放時才設 1
+    app_enable_docs: bool = False  # /api/docs（Swagger）；院內部署建議維持關閉
+    app_rate_limit: int = 30  # 每個來源 IP 每分鐘可呼叫 /api/ddi、/api/resolve 的次數；0 = 不限
+    app_session_hours: int = 12  # 存取碼登入後 cookie 有效時數
     app_public_url: str = ""  # 手機配對 QR 用的網址，例：https://192.168.1.20:8443
     app_ssl_certfile: str = ""  # 設定後以 HTTPS 提供服務（手機即時相機需要 HTTPS）
     app_ssl_keyfile: str = ""
@@ -98,6 +117,18 @@ class Settings:
     @property
     def medgemma_enabled(self) -> bool:
         return bool(self.medgemma_base_url)
+
+    @property
+    def persistent_cache(self) -> bool:
+        return not self.drugbank_mock and (self.cache_lookup_seconds > 0 or self.cache_ddi_seconds > 0)
+
+    def open_access_problem(self) -> str:
+        """非本機開放且未設存取碼時回傳說明（fail-closed 用）；沒問題回空字串。"""
+        if self.app_access_key or self.app_allow_open or is_loopback(self.app_host):
+            return ""
+        return (f"APP_HOST={self.app_host} 會讓院內網路其他電腦連入，但未設定 APP_ACCESS_KEY：任何人都能呼叫 API、"
+                "消耗 DrugBank 配額。請在 .env 設定 APP_ACCESS_KEY（建議），"
+                "或確認風險後設定 APP_ALLOW_OPEN=1。")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -115,9 +146,9 @@ class Settings:
             drugbank_region=_env("DRUGBANK_REGION", "us"),
             drugbank_auth_mode=_env("DRUGBANK_AUTH_MODE", "token").lower(),
             drugbank_token_path=_env("DRUGBANK_TOKEN_PATH", "/v1/tokens"),
-            drugbank_token_ttl=_env("DRUGBANK_TOKEN_TTL"),
+            drugbank_token_ttl=os.environ.get("DRUGBANK_TOKEN_TTL", "12").strip(),
             drugbank_token_reuse_seconds=_int("DRUGBANK_TOKEN_REUSE_SECONDS", 3000),
-            drugbank_name_search_path=_env("DRUGBANK_NAME_SEARCH_PATH", "/v1/{region}/drug_names"),
+            drugbank_name_search_path=_env("DRUGBANK_NAME_SEARCH_PATH", "auto"),
             drugbank_name_fuzzy=_bool("DRUGBANK_NAME_FUZZY", False),
             drugbank_ddi_path=_env("DRUGBANK_DDI_PATH", "/v1/ddi"),
             drugbank_ddi_method=_env("DRUGBANK_DDI_METHOD", "GET").upper(),
@@ -127,8 +158,9 @@ class Settings:
             drugbank_timeout=_int("DRUGBANK_TIMEOUT", 20),
             drugbank_mock=_bool("DRUGBANK_MOCK", False),
             cache_path=_path("CACHE_PATH", "cache/twddi.sqlite"),
-            cache_lookup_seconds=_int("CACHE_LOOKUP_SECONDS", 7 * 86400),
+            cache_lookup_seconds=_int("CACHE_LOOKUP_SECONDS", 0),
             cache_ddi_seconds=_int("CACHE_DDI_SECONDS", 0),
+            memo_seconds=_int("MEMO_SECONDS", 3600),
             medgemma_base_url=_env("MEDGEMMA_BASE_URL").rstrip("/"),
             medgemma_model=_env("MEDGEMMA_MODEL", "medgemma"),
             medgemma_api_key=_env("MEDGEMMA_API_KEY"),
@@ -142,6 +174,10 @@ class Settings:
             app_host=_env("APP_HOST", "127.0.0.1"),
             app_port=_int("APP_PORT", 8000),
             app_access_key=_env("APP_ACCESS_KEY"),
+            app_allow_open=_bool("APP_ALLOW_OPEN", False),
+            app_enable_docs=_bool("APP_ENABLE_DOCS", False),
+            app_rate_limit=_int("APP_RATE_LIMIT", 30),
+            app_session_hours=_int("APP_SESSION_HOURS", 12),
             app_public_url=_env("APP_PUBLIC_URL").rstrip("/"),
             app_ssl_certfile=_env("APP_SSL_CERTFILE"),
             app_ssl_keyfile=_env("APP_SSL_KEYFILE"),

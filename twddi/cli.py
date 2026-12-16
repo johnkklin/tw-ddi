@@ -49,10 +49,13 @@ async def main_async(args: argparse.Namespace) -> int:
                 if ing["status"] == "direct":
                     parts.append(f"{ing['display']}→{ing['drugbank_name']} ({ing['drugbank_id']})")
                 elif ing["status"] == "surrogate":
-                    parts.append(f"{ing['display']}→*{ing['drugbank_name']} ({ing['drugbank_id']}，替代)")
+                    parts.append(f"{ing['display']}→*{ing['drugbank_name']} ({ing['drugbank_id']}，替代，"
+                                 f"信心{ing['surrogate_confidence'] or '低'})")
                 else:
                     parts.append(f"{ing['display']}→無法對應")
-            print(f"  {inp['query']} ⇒ {inp['label']}：" + "；".join(parts))
+            how = inp["match_zh"] + (f" {inp['match_score']:g}" if inp["match_score"] is not None else "")
+            flag = "，請確認" if inp["confirm"] else ""
+            print(f"  {inp['query']} ⇒ {inp['label']}〔{how}{flag}〕：" + "；".join(parts))
         print(f"\n== 交互作用（{res['source']}，{len(res['interactions'])} 筆）==")
         for r in res["interactions"]:
             c = COLOR.get(r["severity"], "") if tty else ""

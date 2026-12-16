@@ -33,7 +33,20 @@ _GS_SUBST = ("<GS>", "{GS}", "[GS]", "^]", "␝")
 _FIXED = {"00": 18, "01": 14, "02": 14, "11": 6, "12": 6, "13": 6, "15": 6, "16": 6, "17": 6, "20": 2}
 _VAR = {"10": 20, "21": 20, "22": 20, "30": 8, "37": 8, "240": 30, "241": 30, "250": 30, "710": 20,
         "711": 20, "712": 20, "713": 20, "714": 20, "715": 20}
-_LEARNABLE_RE = re.compile(r"^[A-Za-z0-9\-_.()/\x1d]{3,48}$")
+# 開頭必須是英數字或 "("（GS1 括號格式）：避免 - = + @ 開頭被試算表當成公式
+_LEARNABLE_RE = re.compile(r"^[A-Za-z0-9(][A-Za-z0-9\-_.()/\x1d]{2,47}$")
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def csv_safe(v: str) -> str:
+    """寫入 CSV 前中和公式注入（用 Excel 開啟 barcodes.csv 時不會執行）。"""
+    v = str(v)
+    return "'" + v if v.startswith(_FORMULA_START) else v
+
+
+def csv_unsafe(v: str) -> str:
+    v = (v or "").strip()
+    return v[1:] if v.startswith("'") and v[1:].startswith(_FORMULA_START) else v
 
 
 def gtin_valid(d: str) -> bool:
@@ -152,8 +165,8 @@ class BarcodeIndex:
         lines = [ln for ln in self.path.read_text(encoding="utf-8-sig").splitlines()
                  if ln.strip() and not ln.lstrip().startswith("#")]
         for r in csv.DictReader(lines):
-            key = (r.get("barcode") or "").strip().upper()
-            did = (r.get("drug_id") or "").strip()
+            key = csv_unsafe(r.get("barcode") or "").upper()
+            did = csv_unsafe(r.get("drug_id") or "")
             if key and did:
                 self.learned[key] = did
 
@@ -185,10 +198,10 @@ class BarcodeIndex:
         matches: list[dict] = []
         seen: set[str] = set()
 
-        def add(d: "TWDrug | None", via: str) -> None:
+        def add(d: "TWDrug | None", via: str, confirm: bool = False) -> None:
             if d and d.id not in seen:
                 seen.add(d.id)
-                matches.append({**d.to_dict(), "via": via})
+                matches.append({**d.to_dict(), "via": via, "confirm": confirm})
 
         if p.gtin:
             add(*self._by_value(p.gtin))
@@ -202,7 +215,7 @@ class BarcodeIndex:
         if not matches and p.kind == "text" and not p.tokens and re.search(r"[A-Za-z]{4,}", p.cleaned):
             res = self.table.search(p.cleaned, 1)
             if res and res[0][1] >= 92:
-                add(res[0][0], f"品名比對（{res[0][1]}）")
+                add(res[0][0], f"品名比對（{res[0][1]}）", confirm=True)  # 非條碼精確對應，介面要求確認
         return {
             "code": p.cleaned,
             "parsed": p.to_dict(),
@@ -232,6 +245,6 @@ class BarcodeIndex:
                 w = csv.writer(f)
                 if new:
                     w.writerow(["barcode", "drug_id", "code", "name", "created"])
-                w.writerow([key, d.id, d.code, d.label, time.strftime("%Y-%m-%d %H:%M")])
+                w.writerow([csv_safe(x) for x in (key, d.id, d.code, d.label, time.strftime("%Y-%m-%d %H:%M"))])
             self.learned[key] = d.id
         return {"barcode": key, "drug": d.to_dict()}

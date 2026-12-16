@@ -14,7 +14,7 @@
   本程式這樣處理：
   - 台灣藥品模糊搜尋全部在記憶體內做，3 萬筆約 3–20 ms，打字就出建議。
   - MedGemma 只在本地找不到時才呼叫。
-  - DrugBank 的名稱→ID 查詢存在 SQLite 快取，同一成分第二次查不必再上網。
+  - 同一成分的 DrugBank 查詢結果在記憶體暫存 1 小時（`MEMO_SECONDS`），第二次查不必再上網；預設不寫入磁碟。
   - 多個藥同時並行查詢。
   - DDI 一次送出全部 ID，只要一次請求。
 - **合規**：純前端網頁（只有 HTML/JS）一定要把金鑰放進瀏覽器，這不合規。
@@ -23,6 +23,8 @@
   另外也有命令列版（`python -m twddi.cli`）。
 
 ## 快速開始
+
+需要 **Python 3.10 以上**（程式用到 `str | None` 等 3.10 語法；已在 3.13 測試）。
 
 ```bash
 python -m venv .venv
@@ -35,6 +37,8 @@ source .venv/bin/activate        # Windows：.venv\Scripts\activate
 ```bash
 pip install -r requirements.txt
 ```
+
+（要完全重現測試過的套件版本，改用 `pip install -r requirements-lock.txt`。）
 
 ```bash
 cp .env.example .env             # 填入金鑰等設定
@@ -57,7 +61,11 @@ python -m twddi.cli --selfcheck
 ```
 
 `--selfcheck` 會實際換一次 token、搜尋 simvastatin、查 simvastatin×amlodipine 的 DDI，
-並印出原始 JSON 片段，可用來確認欄位格式與下面的預設一致。
+並印出原始 JSON 片段，可用來確認欄位格式與下面的預設一致。它也會顯示：
+
+- `name_search.endpoint`：自動偵測到的名稱搜尋端點（見下方說明）。
+- `region_check`：用未在美國上市的 domperidone 測試區域過濾有沒有生效。
+  若出現「警告」，代表「美國查無 → 用替代藥」的判斷會失準，請依官方文件調整端點或 region 參數。
 
 ## 合規設計（DrugBank Token Authentication）
 
@@ -73,15 +81,31 @@ python -m twddi.cli --selfcheck
   token 到期前會自動換新，被撤銷（401）時會自動重換一次。
 - 送到 DrugBank 和 MedGemma 的只有藥名/成分，**不送病歷號、姓名等病人資料**。
 - 遵守 429 `Retry-After`，同時連線數有上限（`DRUGBANK_MAX_CONCURRENCY`）。
-- 快取期限可以調整：`CACHE_LOOKUP_SECONDS` 管名稱→ID，`CACHE_DDI_SECONDS` 管 DDI 結果，預設 0（不快取）。
-  **請依您的 DrugBank 授權條款設定**。
-- 院內多人使用時，設 `APP_HOST=0.0.0.0`，並設定 `APP_ACCESS_KEY`。
-  設定後網頁第一次使用時會詢問存取碼。
+- **快取與授權條款**：DrugBank 條款一般禁止用 API 結果建立通用藥物資料庫，也禁止把 API 轉送（proxy）給第三方使用。
+  因此預設 `CACHE_LOOKUP_SECONDS=0`、`CACHE_DDI_SECONDS=0`，API 結果**不寫入磁碟**（不會建立 SQLite 檔），
+  只在程序記憶體暫存成分對應 1 小時（`MEMO_SECONDS`，重啟即消失）。
+  要開磁碟快取前，**請先向 DrugBank 確認您的授權範圍**。
+  本程式只給院內人員查詢，請勿開放到院外或讓其他系統大量呼叫。
+- **存取控制（fail-closed）**：
+  - 院內多人使用時設 `APP_HOST=0.0.0.0`，**必須**同時設 `APP_ACCESS_KEY`，否則 `run.py` 拒絕啟動。
+    沒設存取碼時，API 只接受本機（127.0.0.1）連線。確認風險後才可用 `APP_ALLOW_OPEN=1` 開放。
+    放在反向代理（nginx 等）後面時，所有連線都會被看成本機，這時務必設定存取碼。
+  - 網頁第一次使用時詢問存取碼，伺服器換發 12 小時有效的 HttpOnly、SameSite=Strict cookie；
+    存取碼**不存在瀏覽器**（JavaScript 讀不到），程式也可以直接帶 `X-Access-Key` 標頭。
+  - 網頁以 Content-Security-Policy 限制只能執行本站的 script 檔，降低 XSS 風險。
+  - `/api/ddi`、`/api/resolve` 與存取碼錯誤，依來源 IP 每分鐘限 30 次（`APP_RATE_LIMIT`）。
+    搜尋字串、輸入長度也有上限。結果頁會顯示「本次 DrugBank 請求 N 次」，方便掌握配額用量。
+  - `/api/docs`（Swagger）預設關閉，需要時設 `APP_ENABLE_DOCS=1`。
 - 頁尾有標示資料來源 DrugBank 與「僅供臨床參考」聲明。
   如果您的授權有指定的署名文字，請改 `twddi/static/index.html` 的 footer。
 
 > ⚠️ 撰寫時這個環境連不到 `docs.drugbank.com`。下面的端點格式依 DrugBank 的公開範例與慣例實作：
-> `Authorization` 標頭、`/v1/ddi` 回傳 `interactions[].product_ingredient / affected_product_ingredient / severity / description / management`。
+> `Authorization` 標頭、token 換發送 `{"ttl": 12}`、`/v1/ddi` 回傳 `interactions[].product_ingredient / affected_product_ingredient / severity / description / management`。
+>
+> **名稱搜尋端點預設自動偵測**（`DRUGBANK_NAME_SEARCH_PATH=auto`）：依序試
+> `/v1/product_concepts?q=…&region=us` → `/v1/drug_names?q=…&region=us` → `/v1/us/product_concepts` → `/v1/us/drug_names`，
+> 用第一個回 200 的並記住；路徑不存在（404/405/400）或方案不含（403）就試下一個，金鑰錯誤（401）直接報錯。
+>
 > **所有路徑都可以在 `.env` 修改，不必改程式**：
 > `DRUGBANK_TOKEN_PATH`、`DRUGBANK_NAME_SEARCH_PATH`、`DRUGBANK_DDI_PATH`、`DRUGBANK_DDI_METHOD`、`DRUGBANK_DRUG_PATH`、`DRUGBANK_TOKEN_TTL`。
 > 請對照官方文件，並用 `--selfcheck` 確認。
@@ -90,8 +114,14 @@ python -m twddi.cli --selfcheck
 
 1. **台灣藥品 → 成分**
    - 本地藥品檔模糊搜尋（中文、英文、錯字、健保碼）。
-   - 分數 ≥ `FUZZY_AUTO_ACCEPT`（88）時直接採用。
-   - 分數不夠時請 MedGemma 判讀成英文學名，再回本地藥品檔驗證。
+   - 從下拉選單親自選的藥直接採用。
+   - 批次貼上、命令列、API 文字輸入、條碼品名比對屬於「自動對應」：
+     - 分數 ≥ `FUZZY_AUTO_ACCEPT`（88）時採用第一名；分數不夠時請 MedGemma 判讀成英文學名，再回本地藥品檔驗證。
+     - 下列情況會**要求確認**，避免名稱相近的藥（look-alike）被自動對錯：
+       模糊比對（錯字）、MedGemma 判讀、藥品檔查無而以文字直接查、輸入太短、
+       同一分數層級有不同成分的品項（例如 `amlo` 同時符合 Norvasc 與 Caduet）。
+     - 網頁會在查詢前列出這些項目請您確認；API/命令列結果則在「注意」最前面列出「請確認對應」。
+   - 結果的「藥品對應明細」表會列出每筆的對應方式與分數（代碼完全相同／名稱開頭相符／模糊比對／AI…）。
    - 複方會拆成每個成分分別查。
 2. **成分 → DrugBank**
    - 用 DrugBank 的 `us` 區域名稱搜尋，並自動試：
@@ -107,6 +137,15 @@ python -m twddi.cli --selfcheck
       限定同組可以避免 AI 亂選。
    3. 同組沒有候選時，請 MedGemma 建議同機轉的藥，經 DrugBank 驗證確實在美國上市，並比對 ATC。
       ATC 不同組時，結果會特別註明。
+
+   結果會同時顯示**替代依據、信心等級**和**兩者的 ATC 全碼**：
+
+   | 依據 | 信心 |
+   |---|---|
+   | 人工對照（surrogates.csv） | 高 |
+   | ATC 同組規則（編號最小者） | 中 |
+   | ATC 同組＋AI 挑選、AI 建議且 ATC 前五碼相同 | 中低 |
+   | AI 建議，ATC 不同組或未知 | 低 |
 4. **結果 → 台灣藥品**
    - DrugBank 回傳的成分 ID 對回您輸入的台灣品名。
    - 說明文字中的成分名旁邊會加註台灣品名，例如 `Warfarin〔可化凝錠〕`。
@@ -128,7 +167,7 @@ python -m twddi.cli --selfcheck
 | 裝置 | 怎麼接 | 條件 |
 |---|---|---|
 | USB／藍牙條碼槍（鍵盤模式，POS 常見） | 插上就能用，游標停在網頁任何地方都可以直接掃，不必先點輸入框 | 切換成**英文輸入法**（注音會攔截條碼）；掃描器結尾送 Enter（多數出廠預設） |
-| 手機當掃描器 | 電腦端按「手機／POS 配對」，手機掃畫面上的 QR Code，之後手機掃到的藥會自動出現在電腦清單 | 手機與伺服器在同一院內網路；`APP_HOST=0.0.0.0`。「即時相機」需 HTTPS，「拍照辨識」HTTP 就能用 |
+| 手機當掃描器 | 電腦端按「手機／POS 配對」，手機掃畫面上的 QR Code，之後手機掃到的藥會自動出現在電腦清單 | 手機與伺服器在同一院內網路；`APP_HOST=0.0.0.0`（須設存取碼；手機只憑配對通道，不必輸入存取碼）。「即時相機」需 HTTPS，「拍照辨識」HTTP 就能用 |
 | 手機直接開網頁 | 手機瀏覽器開本系統網址，使用「相機掃描」或「拍照辨識」 | 同上 |
 | 電腦視訊鏡頭 | 「相機掃描」 | HTTPS，或本機 `127.0.0.1` |
 | 序列埠條碼槍（RS-232／USB 虛擬 COM） | Chrome／Edge 按「序列埠條碼槍」；沒有這兩種瀏覽器的電腦用 `tools/serial_bridge.py` | — |
@@ -150,6 +189,7 @@ TFDA 許可證資料集可能有「包裝與國際條碼」欄，但我沒有實
 
 - 條碼內容只在院內伺服器比對，不送到 DrugBank 或 MedGemma，也不寫入紀錄。
 - 只有「看起來像產品代碼」的條碼才能被學習儲存；長串或含中文的內容（可能是含病人資料的藥袋 QR）不會存檔。
+- `barcodes.csv` 寫入時有鎖，並中和 `= + - @` 開頭的儲存格（防止用 Excel 開啟時被當成公式執行）。
 - 配對 token 放在網址 `#` 後面，不會出現在伺服器紀錄；配對通道只存在記憶體，12 小時後失效。
 
 ### 手機即時相機需要 HTTPS
@@ -164,6 +204,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 825 -keyout key.pem -out cert.pe
 
 ```
 APP_HOST=0.0.0.0
+APP_ACCESS_KEY=<自訂一組存取碼>
 APP_PORT=8443
 APP_SSL_CERTFILE=cert.pem
 APP_SSL_KEYFILE=key.pem
@@ -230,9 +271,12 @@ pip install pytest && python -m pytest -q
 - 替代藥 \*
 - 複方拆解
 - 重複/同類警示
-- token 被撤銷後自動重換
-- 存取碼
-- 條碼解析（EAN、GS1 DataMatrix、藥袋多代碼）、學習、配對通道
+- token 被撤銷後自動重換、token ttl、短效 token 的換發時機
+- 名稱搜尋端點自動偵測與退路、區域過濾檢查
+- 預設不寫磁碟快取、DrugBank 請求計數
+- 存取碼、cookie 登入、未設存取碼只准本機、run.py 拒絕啟動、節流、長度上限、CSP、/api/docs 預設關閉
+- 自動對應的確認規則、替代藥依據與信心等級
+- 條碼解析（EAN、GS1 DataMatrix、藥袋多代碼）、學習、CSV 公式注入防護、配對通道
 
 ## 檔案結構
 
@@ -247,8 +291,8 @@ twddi/medgemma.py      MedGemma 用戶端
 twddi/web.py           FastAPI（/api/search、/api/ddi、/api/barcode、/api/scan/…）
 twddi/barcode.py       條碼解析（EAN／GS1／院內碼）、對應、學習
 twddi/scanhub.py       手機／POS 配對通道（即時推送）
-twddi/static/index.html 網頁介面
-twddi/static/scan.html 手機掃描頁
+twddi/static/index.html 網頁介面（app.js 為其程式）
+twddi/static/scan.html 手機掃描頁（scan-page.js 為其程式）
 twddi/static/scanner.js 條碼槍、相機、拍照、序列埠的共用程式
 twddi/static/vendor/   條碼辨識引擎 zxing-wasm（MIT，已內附，不需連外網）
 tools/serial_bridge.py 序列埠條碼槍 → 配對通道

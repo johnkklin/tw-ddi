@@ -2,11 +2,14 @@
 
 資料是為了展示流程而寫的「示範資料」，交互作用說明都標註 [MOCK]，不可作臨床判讀。
 同時模擬 token 流程：/v1/tokens 需 API key，其餘端點需 Bearer token。
+名稱搜尋支援 /v1/product_concepts、/v1/drug_names（?region=）與路徑式 /v1/{region}/…；
+沒帶區域時回傳所有區域的產品（模擬區域過濾沒生效），以便測試 selfcheck 的區域檢查。
 """
 from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 from urllib.parse import parse_qs
 
@@ -27,10 +30,11 @@ US_DRUGS = {
     "DB00364": ("Sucralfate", ["Carafate"], "A02BX02"),
     "DB01233": ("Metoclopramide", ["Reglan"], "A03FA01"),
 }
-# 非美國上市（drug_names 搜不到，但 /v1/drugs/{id} 有資料）
+# 非美國上市（region=us 搜不到；其他區域或不帶區域時搜得到；/v1/drugs/{id} 有資料）
 NON_US = {
     "DB01184": ("Domperidone", "A03FA03"),
 }
+NON_US_BRANDS = {"DB01184": ["Motilium"]}
 
 INTERACTIONS = [
     ("DB00381", "DB00641", "moderate", "increase_serum_concentration",
@@ -64,6 +68,39 @@ _issued: set[str] = set()
 stats = {"token_requests": 0, "api_requests": 0}
 
 
+def _region(path: str, qs: dict) -> str:
+    m = re.match(r"^/v1/([a-z]{2})/", path)
+    return m.group(1) if m else (qs.get("region", [""])[0]).lower()
+
+
+def _name_search(path: str, qs: dict) -> httpx.Response:
+    q = (qs.get("q", [""])[0]).lower()
+    region = _region(path, qs)
+    pool = [(dbid, name, brands) for dbid, (name, brands, _) in US_DRUGS.items()]
+    if region != "us":
+        pool += [(dbid, NON_US[dbid][0], brands) for dbid, brands in NON_US_BRANDS.items()]
+    products = []
+    for dbid, name, brands in pool:
+        for b in brands:
+            if q and (q in b.lower() or q in name.lower()):
+                products.append({"name": b, "ingredients": [{"drugbank_id": dbid, "name": name}]})
+    if path.endswith("/product_concepts"):  # 產品概念：最上層即為清單
+        return httpx.Response(200, json=[{"drugbank_pcid": f"DBPC{i:07d}", "display_name": p["name"], **p}
+                                         for i, p in enumerate(products, 1)])
+    return httpx.Response(200, json={"products": products})
+
+
+def make_handler(disabled: tuple[str, ...] = ()):
+    """disabled：模擬不存在的端點（例如 ("product_concepts",)），用來測試自動偵測的退路。"""
+    def h(request: httpx.Request) -> httpx.Response:
+        name = request.url.path.rstrip("/").rsplit("/", 1)[-1]
+        if name in disabled:
+            stats["api_requests"] += 1
+            return httpx.Response(404, json={"error": "Not found"})
+        return handler(request)
+    return h
+
+
 def handler(request: httpx.Request) -> httpx.Response:
     path = request.url.path
     auth = request.headers.get("authorization", "")
@@ -80,14 +117,8 @@ def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(401, json={"error": "Unauthorized"})
 
     qs = parse_qs(request.url.query.decode())
-    if path.endswith("/drug_names"):
-        q = (qs.get("q", [""])[0]).lower()
-        products = []
-        for dbid, (name, brands, _) in US_DRUGS.items():
-            for b in brands:
-                if q and (q in b.lower() or q in name.lower()):
-                    products.append({"name": b, "ingredients": [{"drugbank_id": dbid, "name": name}]})
-        return httpx.Response(200, json={"products": products})
+    if path.endswith("/drug_names") or path.endswith("/product_concepts"):
+        return _name_search(path, qs)
 
     if "/drugs/" in path:
         dbid = path.rstrip("/").split("/")[-1]
@@ -121,5 +152,5 @@ def handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(404, json={"error": f"mock: unknown path {path}"})
 
 
-def transport() -> httpx.MockTransport:
-    return httpx.MockTransport(handler)
+def transport(disabled: tuple[str, ...] = ()) -> httpx.MockTransport:
+    return httpx.MockTransport(make_handler(disabled) if disabled else handler)

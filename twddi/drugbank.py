@@ -6,14 +6,18 @@
   "Authorization: Bearer <token>"；token 到期前自動換發，遇 401 自動重換一次。
 - 只送出藥品名稱/DrugBank ID，不送任何病人識別資料。
 - 遵守 429 Retry-After；同時連線數有上限。
-- 快取期限可設定（CACHE_LOOKUP_SECONDS / CACHE_DDI_SECONDS），請依授權條款調整。
+- 預設不把 API 結果寫入磁碟（CACHE_LOOKUP_SECONDS=0）；DrugBank 條款限制以 API 結果建立資料庫，
+  要開快取前請先確認授權範圍。
 
+名稱搜尋端點預設 auto：依序試 /v1/product_concepts、/v1/drug_names（region 以 query 參數傳），
+再試路徑式 /v1/{region}/…，用第一個回 200 的，並記住（--selfcheck 會顯示選到哪一個）。
 各端點路徑皆可由 .env 覆寫（DRUGBANK_*_PATH），若官方文件與預設不同，改設定即可，不必改程式。
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
 import logging
 import re
@@ -33,6 +37,18 @@ log = logging.getLogger(__name__)
 
 class DrugBankError(RuntimeError):
     pass
+
+
+# 名稱搜尋端點候選（DRUGBANK_NAME_SEARCH_PATH=auto 時依序嘗試）
+NAME_SEARCH_CANDIDATES = (
+    "/v1/product_concepts",
+    "/v1/drug_names",
+    "/v1/{region}/product_concepts",
+    "/v1/{region}/drug_names",
+)
+
+# 每次 DDI 檢查的 DrugBank 請求計數（讓介面顯示配額消耗）
+request_counter: contextvars.ContextVar[dict | None] = contextvars.ContextVar("drugbank_requests", default=None)
 
 
 def _jwt_exp(token: str) -> float | None:
@@ -72,10 +88,13 @@ class TokenManager:
         self.s = s
         self._token: str | None = None
         self._exp = 0.0
+        self._issued = 0.0
         self._lock = asyncio.Lock()
 
     def _valid(self) -> bool:
-        return bool(self._token) and time.time() < self._exp - 120
+        # 到期前換發：一般提前 120 秒；token 壽命很短時改為提前壽命的 10%
+        margin = min(120.0, 0.1 * max(self._exp - self._issued, 0.0))
+        return bool(self._token) and time.time() < self._exp - margin
 
     def invalidate(self) -> None:
         self._token = None
@@ -113,7 +132,8 @@ class TokenManager:
             if not exp and isinstance(data, dict) and data.get("expires_in"):
                 exp = time.time() + float(data["expires_in"])
             self._token = tok
-            self._exp = exp or time.time() + self.s.drugbank_token_reuse_seconds
+            self._issued = time.time()
+            self._exp = exp or self._issued + self.s.drugbank_token_reuse_seconds
             log.info("DrugBank token 已換發，%d 秒後到期", int(self._exp - time.time()))
             return tok
 
@@ -125,6 +145,9 @@ class DrugBankClient:
         self.tokens = TokenManager(s)
         self._sem = asyncio.Semaphore(max(1, s.drugbank_max_concurrency))
         self._http = httpx.AsyncClient(timeout=s.drugbank_timeout, transport=transport, follow_redirects=True)
+        p = s.drugbank_name_search_path.strip()
+        self.name_path: str | None = None if p.lower() in ("", "auto") else p
+        self._discover_lock = asyncio.Lock()
         if not s.drugbank_api_key:
             log.warning("未設定 DRUGBANK_API_KEY")
 
@@ -144,6 +167,9 @@ class DrugBankClient:
         last = ""
         for attempt in range(4):
             headers = {"Accept": "application/json", "Authorization": await self._auth_header()}
+            counter = request_counter.get()
+            if counter is not None:
+                counter["n"] = counter.get("n", 0) + 1
             async with self._sem:
                 try:
                     r = await self._http.request(method, url, params=params, json=json_body, headers=headers)
@@ -170,14 +196,43 @@ class DrugBankClient:
         raise DrugBankError(f"DrugBank 請求失敗（{method} {url}）：{last}")
 
     # ------------------------------------------------------------- lookups
-    async def search_names(self, q: str) -> Any:
-        path = self.s.drugbank_name_search_path.format(region=self.s.drugbank_region)
+    def _name_request(self, template: str, q: str) -> tuple[str, dict[str, Any]]:
         params: dict[str, Any] = {"q": q}
+        if "{region}" in template:
+            path = template.format(region=self.s.drugbank_region)
+        else:
+            path = template
+            if self.s.drugbank_region:
+                params["region"] = self.s.drugbank_region
         if self.s.drugbank_name_fuzzy:
             params["fuzzy"] = "true"
+        return path, params
+
+    async def _discover_name_path(self, q: str) -> Any:
+        tried: list[str] = []
+        for cand in NAME_SEARCH_CANDIDATES:
+            path, params = self._name_request(cand, q)
+            status, data, _ = await self._request("GET", path, params=params)
+            if status < 300:
+                self.name_path = cand
+                log.info("DrugBank 名稱搜尋端點：%s（自動偵測）", cand)
+                return data
+            if status == 401:
+                raise DrugBankError(f"名稱搜尋 HTTP 401：金鑰或 token 無效（{path}）")
+            # 404/405/400/403（不存在、方法不符、參數不符、方案未含此端點）→ 試下一個
+            tried.append(f"{path} → HTTP {status}")
+        raise DrugBankError("找不到可用的名稱搜尋端點（" + "；".join(tried) +
+                            "）。請對照官方文件設定 DRUGBANK_NAME_SEARCH_PATH")
+
+    async def search_names(self, q: str) -> Any:
+        if self.name_path is None:
+            async with self._discover_lock:
+                if self.name_path is None:
+                    return await self._discover_name_path(q)
+        path, params = self._name_request(self.name_path, q)
         status, data, _ = await self._request("GET", path, params=params)
         if status >= 400:
-            raise DrugBankError(f"名稱搜尋失敗 HTTP {status}（請確認 DRUGBANK_NAME_SEARCH_PATH）：{str(data)[:200]}")
+            raise DrugBankError(f"名稱搜尋失敗 HTTP {status}（{path}；請確認 DRUGBANK_NAME_SEARCH_PATH）：{str(data)[:200]}")
         return data
 
     async def find_ingredient(self, name: str) -> dict | None:
@@ -200,7 +255,7 @@ class DrugBankClient:
 
     @staticmethod
     def _match_ingredient(q: str, data: Any) -> dict | None:
-        products = _as_list(data, ("products", "results", "drug_names", "drugs", "data"))
+        products = _as_list(data, ("products", "product_concepts", "results", "drug_names", "drugs", "data"))
         qc = canonical(q)
         cands: list[tuple[dict, dict]] = []  # (product, ingredient)
         for p in products:
@@ -303,12 +358,21 @@ class DrugBankClient:
             self.tokens.invalidate()
             await self.tokens.get(self._http)
             out["token"] = f"OK，{int(self.tokens.expires_at - time.time())} 秒後到期"
-        path = self.s.drugbank_name_search_path.format(region=self.s.drugbank_region)
-        status, data, _ = await self._request("GET", path, params={"q": "simvastatin"})
-        out["name_search"] = {"status": status, "sample": json.dumps(data, ensure_ascii=False)[:600]}
+        data = await self.search_names("simvastatin")
+        path, params = self._name_request(self.name_path or "", "simvastatin")
+        out["name_search"] = {
+            "endpoint": path, "params": params,
+            "auto_detected": self.s.drugbank_name_search_path.lower() in ("", "auto"),
+            "sample": json.dumps(data, ensure_ascii=False)[:600],
+        }
         a = await self.find_ingredient("simvastatin")
         b = await self.find_ingredient("amlodipine")
         out["simvastatin"], out["amlodipine"] = a, b
+        if self.s.drugbank_region.lower() == "us":
+            # domperidone 未在美國上市：若仍搜得到，代表區域過濾沒有生效，「非美國上市 → 替代藥」判斷會失準
+            d = await self.find_ingredient("domperidone")
+            out["region_check"] = ("OK（domperidone 在 US 查無，區域過濾有效）" if not d else
+                                   "警告：domperidone 在 US 搜得到，區域過濾可能沒有生效，請確認 region 參數或改用路徑式端點")
         if a and b:
             items = await self.ddi([a["drugbank_id"], b["drugbank_id"]])
             out["ddi_count"] = len(items)

@@ -13,9 +13,9 @@ from . import mock_drugbank
 from .barcode import BarcodeIndex
 from .cache import TTLCache
 from .config import Settings
-from .drugbank import DrugBankClient
+from .drugbank import DrugBankClient, request_counter
 from .medgemma import MedGemma
-from .resolver import ResolvedIngredient, ResolvedInput, Resolver
+from .resolver import SURROGATE_BASIS_ZH, ResolvedIngredient, ResolvedInput, Resolver
 from .textnorm import title
 from .tw_drugs import TWDrugTable
 
@@ -53,7 +53,8 @@ def build_services(s: Settings, db_transport: httpx.AsyncBaseTransport | None = 
         db_transport = db_transport or mock_drugbank.transport()
         s.drugbank_api_key = s.drugbank_api_key or mock_drugbank.MOCK_API_KEY
     table = TWDrugTable.load(s.tw_drug_files)
-    cache = TTLCache(None if s.drugbank_mock else s.cache_path)
+    # 兩種快取期限都是 0（預設）時不建立 SQLite 檔，API 結果不落地
+    cache = TTLCache(s.cache_path if s.persistent_cache else None)
     db = DrugBankClient(s, cache, transport=db_transport)
     llm = MedGemma(s, transport=llm_transport)
     resolver = Resolver(s, table, db, llm)
@@ -66,6 +67,16 @@ class DDIChecker:
         self.s, self.resolver, self.db, self.llm = s, resolver, db, llm
 
     async def check(self, items: list[dict], translate: bool = False) -> dict:
+        counter = {"n": 0}
+        token = request_counter.set(counter)
+        try:
+            out = await self._check(items, translate)
+        finally:
+            request_counter.reset(token)
+        out["drugbank_requests"] = counter["n"]
+        return out
+
+    async def _check(self, items: list[dict], translate: bool) -> dict:
         t0 = time.perf_counter()
         inputs: list[ResolvedInput] = list(await asyncio.gather(*(self.resolver.resolve_input(it) for it in items)))
         t_resolve = time.perf_counter() - t0
@@ -131,6 +142,8 @@ class DDIChecker:
             "tw_short": inp.tw.short if inp.tw else inp.label,
             "ingredient": title(ing.inn), "drugbank_id": ing.drugbank_id, "drugbank_name": ing.drugbank_name,
             "surrogate": star, "atc": ing.atc,
+            "surrogate_atc": ing.surrogate_atc if star else "",
+            "surrogate_confidence": ing.surrogate_confidence if star else "",
         }
 
     def _row(self, it: dict, inputs: list[ResolvedInput], a_ij: tuple[int, int], b_ij: tuple[int, int]) -> dict:
@@ -167,6 +180,9 @@ class DDIChecker:
     @staticmethod
     def _warnings(inputs: list[ResolvedInput], occ: dict[str, list[tuple[int, int]]]) -> list[str]:
         w: list[str] = []
+        for i, inp in enumerate(inputs):  # 需要確認的自動對應放最前面
+            if inp.confirm:
+                w.append(f"請確認對應：第 {i + 1} 項「{inp.query}」→ {inp.label}（{inp.confirm_reason}）")
         for inp in inputs:
             w += inp.notes
             for ing in inp.ingredients:
@@ -203,7 +219,9 @@ class DDIChecker:
                     out.append(
                         f"* {inp.label}：成分 {title(ing.inn)}（ATC {ing.atc or '未知'}）在 DrugBank "
                         f"{self.s.drugbank_region.upper()} 查無上市資料，改以 {title(ing.surrogate_inn)}"
-                        f"（ATC {ing.surrogate_atc or '未知'}）代替查詢。依據：{ing.surrogate_method}。"
+                        f"（ATC {ing.surrogate_atc or '未知'}）代替查詢。"
+                        f"替代依據：{SURROGATE_BASIS_ZH.get(ing.surrogate_basis, '未知')}，"
+                        f"信心：{ing.surrogate_confidence or '低'}（{ing.surrogate_method}）。"
                         "此為推估結果，請以臨床判斷確認。"
                     )
         return out
