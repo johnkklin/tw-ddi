@@ -1,0 +1,316 @@
+"""DrugBank API 用戶端（伺服器端）。
+
+合規重點
+- API key 只放在伺服器環境變數；預設 DRUGBANK_AUTH_MODE=token：
+  只在 POST /v1/tokens 時使用 API key 換取短效 token，其餘所有 API 呼叫一律用
+  "Authorization: Bearer <token>"；token 到期前自動換發，遇 401 自動重換一次。
+- 只送出藥品名稱/DrugBank ID，不送任何病人識別資料。
+- 遵守 429 Retry-After；同時連線數有上限。
+- 快取期限可設定（CACHE_LOOKUP_SECONDS / CACHE_DDI_SECONDS），請依授權條款調整。
+
+各端點路徑皆可由 .env 覆寫（DRUGBANK_*_PATH），若官方文件與預設不同，改設定即可，不必改程式。
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import logging
+import re
+import time
+from collections import Counter
+from typing import Any
+
+import httpx
+from rapidfuzz import fuzz
+
+from .cache import TTLCache
+from .config import Settings
+from .textnorm import ATC7_RE, canonical, name_variants, norm
+
+log = logging.getLogger(__name__)
+
+
+class DrugBankError(RuntimeError):
+    pass
+
+
+def _jwt_exp(token: str) -> float | None:
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
+        return float(exp) if exp else None
+    except Exception:
+        return None
+
+
+def _next_link(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        m = re.search(r"<([^>]+)>\s*;\s*rel=\"?next\"?", part)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _as_list(data: Any, keys: tuple[str, ...]) -> list:
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for k in keys:
+            if isinstance(data.get(k), list):
+                return data[k]
+    return []
+
+
+class TokenManager:
+    """以 API key 換短效 token，並在記憶體內重用到快到期為止。"""
+
+    def __init__(self, s: Settings) -> None:
+        self.s = s
+        self._token: str | None = None
+        self._exp = 0.0
+        self._lock = asyncio.Lock()
+
+    def _valid(self) -> bool:
+        return bool(self._token) and time.time() < self._exp - 120
+
+    def invalidate(self) -> None:
+        self._token = None
+
+    @property
+    def expires_at(self) -> float:
+        return self._exp if self._token else 0.0
+
+    async def get(self, http: httpx.AsyncClient) -> str:
+        if self._valid():
+            return self._token  # type: ignore[return-value]
+        async with self._lock:
+            if self._valid():
+                return self._token  # type: ignore[return-value]
+            body: dict[str, Any] = {}
+            ttl = self.s.drugbank_token_ttl
+            if ttl:
+                body["ttl"] = int(ttl) if ttl.isdigit() else ttl
+            r = await http.post(
+                self.s.drugbank_base_url + self.s.drugbank_token_path,
+                headers={
+                    "Authorization": self.s.drugbank_api_key,
+                    "Content-Type": "application/json",
+                    "Cache-Control": "no-cache",
+                },
+                json=body,
+            )
+            if r.status_code >= 400:
+                raise DrugBankError(f"取得 DrugBank token 失敗：HTTP {r.status_code} {r.text[:300]}")
+            data = r.json()
+            tok = data.get("token") or data.get("access_token") if isinstance(data, dict) else None
+            if not tok:
+                raise DrugBankError(f"token 回應格式無法辨識：{str(data)[:300]}")
+            exp = _jwt_exp(tok)
+            if not exp and isinstance(data, dict) and data.get("expires_in"):
+                exp = time.time() + float(data["expires_in"])
+            self._token = tok
+            self._exp = exp or time.time() + self.s.drugbank_token_reuse_seconds
+            log.info("DrugBank token 已換發，%d 秒後到期", int(self._exp - time.time()))
+            return tok
+
+
+class DrugBankClient:
+    def __init__(self, s: Settings, cache: TTLCache, transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self.s = s
+        self.cache = cache
+        self.tokens = TokenManager(s)
+        self._sem = asyncio.Semaphore(max(1, s.drugbank_max_concurrency))
+        self._http = httpx.AsyncClient(timeout=s.drugbank_timeout, transport=transport, follow_redirects=True)
+        if not s.drugbank_api_key:
+            log.warning("未設定 DRUGBANK_API_KEY")
+
+    async def aclose(self) -> None:
+        await self._http.aclose()
+
+    # ---------------------------------------------------------------- core
+    async def _auth_header(self) -> str:
+        if self.s.drugbank_auth_mode == "key":
+            return self.s.drugbank_api_key
+        return f"Bearer {await self.tokens.get(self._http)}"
+
+    async def _request(
+        self, method: str, path: str, params: dict | None = None, json_body: Any = None
+    ) -> tuple[int, Any, httpx.Headers]:
+        url = path if path.startswith("http") else self.s.drugbank_base_url + path
+        last = ""
+        for attempt in range(4):
+            headers = {"Accept": "application/json", "Authorization": await self._auth_header()}
+            async with self._sem:
+                try:
+                    r = await self._http.request(method, url, params=params, json=json_body, headers=headers)
+                except httpx.HTTPError as e:
+                    last = f"{type(e).__name__}: {e}"
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+            if r.status_code == 401 and self.s.drugbank_auth_mode == "token" and attempt == 0:
+                self.tokens.invalidate()  # token 過期/失效 → 重換一次
+                continue
+            if r.status_code == 429 or r.status_code >= 500:
+                last = f"HTTP {r.status_code}"
+                try:
+                    wait = float(r.headers.get("Retry-After", "") or 1 + attempt)
+                except ValueError:
+                    wait = 1 + attempt
+                await asyncio.sleep(min(wait, 10))
+                continue
+            try:
+                data = r.json() if r.content else None
+            except ValueError:
+                data = r.text
+            return r.status_code, data, r.headers
+        raise DrugBankError(f"DrugBank 請求失敗（{method} {url}）：{last}")
+
+    # ------------------------------------------------------------- lookups
+    async def search_names(self, q: str) -> Any:
+        path = self.s.drugbank_name_search_path.format(region=self.s.drugbank_region)
+        params: dict[str, Any] = {"q": q}
+        if self.s.drugbank_name_fuzzy:
+            params["fuzzy"] = "true"
+        status, data, _ = await self._request("GET", path, params=params)
+        if status >= 400:
+            raise DrugBankError(f"名稱搜尋失敗 HTTP {status}（請確認 DRUGBANK_NAME_SEARCH_PATH）：{str(data)[:200]}")
+        return data
+
+    async def find_ingredient(self, name: str) -> dict | None:
+        """在 DrugBank（設定的區域，預設 us）找成分。找到代表該區域有上市產品。
+
+        回傳 {"drugbank_id", "name", "matched_by", "query"}；找不到回 None。
+        """
+        ck = f"ing:{self.s.drugbank_region}:{canonical(name)}"
+        cached = self.cache.get(ck)
+        if cached is not None:
+            return cached or None
+        result: dict | None = None
+        for variant in name_variants(name):
+            data = await self.search_names(variant)
+            result = self._match_ingredient(variant, data)
+            if result:
+                break
+        self.cache.set(ck, result or {}, self.s.cache_lookup_seconds)
+        return result
+
+    @staticmethod
+    def _match_ingredient(q: str, data: Any) -> dict | None:
+        products = _as_list(data, ("products", "results", "drug_names", "drugs", "data"))
+        qc = canonical(q)
+        cands: list[tuple[dict, dict]] = []  # (product, ingredient)
+        for p in products:
+            if not isinstance(p, dict):
+                continue
+            ings = p.get("ingredients") or []
+            if not ings and p.get("drugbank_id"):
+                ings = [p]
+            for ing in ings:
+                if isinstance(ing, dict) and ing.get("drugbank_id") and ing.get("name"):
+                    cands.append((p, ing))
+        # 1) 成分名完全相同（去鹽後）
+        for _, ing in cands:
+            if canonical(ing["name"]) == qc:
+                return {"drugbank_id": ing["drugbank_id"], "name": ing["name"], "matched_by": "exact", "query": q}
+        # 2) 高度相似（拼字差異）
+        best = max(cands, key=lambda c: fuzz.ratio(canonical(c[1]["name"]), qc), default=None)
+        if best and fuzz.ratio(canonical(best[1]["name"]), qc) >= 93:
+            ing = best[1]
+            return {"drugbank_id": ing["drugbank_id"], "name": ing["name"], "matched_by": "similar", "query": q}
+        # 3) 同義名/品牌名：單方產品名稱含查詢字，且成分一致
+        word = re.compile(rf"\b{re.escape(norm(q))}\b")
+        votes: Counter = Counter()
+        names: dict[str, str] = {}
+        for p, ing in cands:
+            if len(p.get("ingredients") or [ing]) == 1 and word.search(norm(str(p.get("name", "")))):
+                votes[ing["drugbank_id"]] += 1
+                names[ing["drugbank_id"]] = ing["name"]
+        if votes:
+            dbid, n = votes.most_common(1)[0]
+            if n >= 1 and n >= 0.6 * sum(votes.values()):
+                return {"drugbank_id": dbid, "name": names[dbid], "matched_by": "synonym", "query": q}
+        return None
+
+    async def drug_detail(self, dbid: str) -> dict | None:
+        ck = f"drug:{dbid}"
+        cached = self.cache.get(ck)
+        if cached is not None:
+            return cached or None
+        status, data, _ = await self._request("GET", self.s.drugbank_drug_path.format(id=dbid))
+        if status == 404:
+            self.cache.set(ck, {}, self.s.cache_lookup_seconds)
+            return None
+        if status >= 400:
+            raise DrugBankError(f"取得藥物 {dbid} 失敗 HTTP {status}")
+        self.cache.set(ck, data, self.s.cache_lookup_seconds)
+        return data
+
+    async def atc_codes(self, dbid: str) -> list[str]:
+        data = await self.drug_detail(dbid)
+        found: list[str] = []
+
+        def walk(x: Any, in_atc: bool) -> None:
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    walk(v, in_atc or "atc" in str(k).lower())
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v, in_atc)
+            elif isinstance(x, str) and in_atc and ATC7_RE.match(x) and x not in found:
+                found.append(x)
+
+        walk(data, False)
+        return found
+
+    # ----------------------------------------------------------------- DDI
+    async def ddi(self, dbids: list[str]) -> list[dict]:
+        ids = sorted(set(i for i in dbids if i))
+        if len(ids) < 2:
+            return []
+        ck = "ddi:" + ",".join(ids)
+        cached = self.cache.get(ck)
+        if cached is not None:
+            return cached
+        path = self.s.drugbank_ddi_path.format(region=self.s.drugbank_region)
+        if self.s.drugbank_ddi_method == "POST":
+            status, data, headers = await self._request("POST", path, json_body={"drugbank_id": ids})
+        else:
+            params: dict[str, Any] = {"drugbank_id": ",".join(ids)}
+            if self.s.drugbank_ddi_page_size:
+                params["per_page"] = self.s.drugbank_ddi_page_size
+            status, data, headers = await self._request("GET", path, params=params)
+        if status >= 400:
+            raise DrugBankError(f"DDI 查詢失敗 HTTP {status}：{str(data)[:300]}")
+        items = list(_as_list(data, ("interactions", "results", "data")))
+        nxt, pages = _next_link(headers.get("link")), 1
+        while nxt and pages < 20:
+            status, data, headers = await self._request("GET", nxt)
+            if status >= 400:
+                break
+            items += _as_list(data, ("interactions", "results", "data"))
+            nxt, pages = _next_link(headers.get("link")), pages + 1
+        self.cache.set(ck, items, self.s.cache_ddi_seconds)
+        return items
+
+    # ----------------------------------------------------------- selfcheck
+    async def selfcheck(self) -> dict:
+        out: dict[str, Any] = {"auth_mode": self.s.drugbank_auth_mode, "base_url": self.s.drugbank_base_url}
+        if self.s.drugbank_auth_mode == "token":
+            self.tokens.invalidate()
+            await self.tokens.get(self._http)
+            out["token"] = f"OK，{int(self.tokens.expires_at - time.time())} 秒後到期"
+        path = self.s.drugbank_name_search_path.format(region=self.s.drugbank_region)
+        status, data, _ = await self._request("GET", path, params={"q": "simvastatin"})
+        out["name_search"] = {"status": status, "sample": json.dumps(data, ensure_ascii=False)[:600]}
+        a = await self.find_ingredient("simvastatin")
+        b = await self.find_ingredient("amlodipine")
+        out["simvastatin"], out["amlodipine"] = a, b
+        if a and b:
+            items = await self.ddi([a["drugbank_id"], b["drugbank_id"]])
+            out["ddi_count"] = len(items)
+            out["ddi_sample"] = json.dumps(items[:1], ensure_ascii=False)[:1500]
+        return out

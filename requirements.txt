@@ -1,0 +1,6 @@
+fastapi>=0.110
+uvicorn>=0.27
+httpx>=0.27
+rapidfuzz>=3.6
+openpyxl>=3.1      # 讀取 .xlsx 藥品檔（只用 CSV 可不裝）
+segno>=1.6        # 手機配對 QR Code

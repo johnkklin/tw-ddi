@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>手機掃描｜藥物交互作用查詢</title>
+<style>
+  :root{--line:#e2e5ea;--muted:#667085;--accent:#1f5fbf;--ok:#17663a;--warn:#9a5b00}
+  *{box-sizing:border-box}
+  body{margin:0;background:#f5f6f8;color:#1d2330;font:16px/1.5 system-ui,-apple-system,"Noto Sans TC","PingFang TC","Microsoft JhengHei",sans-serif}
+  header{background:#fff;border-bottom:1px solid var(--line);padding:12px 16px;position:sticky;top:0;z-index:2}
+  header h1{font-size:17px;margin:0}
+  #stat{font-size:13px;color:var(--muted)}
+  .dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#c0c6cf;margin-right:6px}
+  .dot.on{background:#22a35a}
+  main{padding:14px 16px 40px;max-width:560px;margin:0 auto}
+  .btns{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  button,.btn{font:inherit;font-size:16px;padding:14px 10px;border-radius:10px;border:1px solid #cfd4dc;background:#fff;text-align:center;cursor:pointer}
+  .primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+  button:disabled{opacity:.45}
+  video{width:100%;border-radius:10px;background:#000;margin-top:12px;aspect-ratio:3/4;object-fit:cover;display:none}
+  video.show{display:block}
+  .note{font-size:13px;color:var(--muted);margin-top:8px}
+  .manual{display:flex;gap:8px;margin-top:12px}
+  .manual input{flex:1;font-size:16px;padding:12px;border:1px solid #cfd4dc;border-radius:10px}
+  .manual button{padding:12px 14px}
+  ul{list-style:none;padding:0;margin:16px 0 0}
+  li{background:#fff;border:1px solid var(--line);border-left:5px solid var(--ok);border-radius:10px;padding:10px 12px;margin-bottom:8px}
+  li.unk{border-left-color:var(--warn)}
+  li .t{font-weight:600}
+  li .m{font:12px ui-monospace,Menlo,Consolas,monospace;color:var(--muted);word-break:break-all}
+  .warn{background:#fff8e6;border:1px solid #f0d58a;border-radius:10px;padding:10px 12px;font-size:14px;margin-bottom:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>手機掃描 → 電腦 DDI 清單</h1>
+  <div id="stat"><span class="dot"></span>連線中…</div>
+</header>
+<main>
+  <div id="nopair" class="warn" hidden>此頁要從電腦端「手機 / POS 配對」的 QR Code 開啟。</div>
+  <div id="httpWarn" class="warn" hidden>目前不是 HTTPS 連線，手機瀏覽器不允許「即時相機」。請用「拍照辨識」，或請管理者設定 HTTPS。</div>
+  <div class="btns">
+    <button class="primary" id="live">即時相機掃描</button>
+    <label class="btn" for="photo">拍照辨識</label>
+  </div>
+  <input type="file" id="photo" accept="image/*" capture="environment" hidden>
+  <video id="video"></video>
+  <div class="note" id="camNote">藍牙條碼槍：配對到手機後，在此頁直接掃描即可（請用英文鍵盤）。</div>
+  <form class="manual" id="manual">
+    <input id="code" inputmode="text" autocomplete="off" placeholder="或手動輸入條碼 / 健保碼">
+    <button>送出</button>
+  </form>
+  <ul id="list"></ul>
+</main>
+<script type="module">
+import { attachKeyboardWedge, beep, canLiveCamera, detectFile, startCamera } from "/static/scanner.js";
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const cid = new URLSearchParams(location.search).get("c") || "";
+const token = new URLSearchParams(location.hash.slice(1)).get("t") || "";  // token 放在 # 後面，不會送到伺服器紀錄
+let stopCam = null;
+
+function stat(on, text){ $("#stat").innerHTML = `<span class="dot ${on ? "on" : ""}"></span>${esc(text)}`; }
+
+async function ping(){
+  if (!cid || !token) { $("#nopair").hidden = false; stat(false, "未配對"); return false; }
+  try {
+    const r = await fetch(`/api/scan/${cid}`, { headers: { "X-Channel-Token": token } });
+    if (r.status === 403) { stat(false, "配對已過期，請在電腦端重新配對"); return false; }
+    const d = await r.json();
+    stat(d.desktop_connected, d.desktop_connected ? "已連線到電腦端" : "電腦端未開啟（掃描結果會在電腦開啟配對視窗後才顯示）");
+    return true;
+  } catch (e) { stat(false, "無法連到伺服器"); return false; }
+}
+
+async function send(code, source){
+  if (!cid || !token) return;
+  try {
+    const r = await fetch(`/api/scan/${cid}`, { method: "POST",
+      headers: { "X-Channel-Token": token, "X-Scan-Source": "phone", "Content-Type": "application/json" },
+      body: JSON.stringify({ code }) });
+    if (!r.ok) { beep(false); stat(false, r.status === 403 ? "配對已過期" : "送出失敗"); return; }
+    const res = await r.json();
+    beep(res.matches.length > 0);
+    const li = document.createElement("li");
+    if (res.matches.length) {
+      li.innerHTML = `<div class="t">${res.matches.map(m => esc(m.name_zh || m.label)).join("、")}</div>
+        <div class="m">${esc(res.matches[0].name_en || "")}</div>
+        <div class="m">${esc(source)} · ${esc(res.code)}${res.parsed.expiry ? " · 效期 " + esc(res.parsed.expiry) : ""}</div>`;
+    } else {
+      li.className = "unk";
+      li.innerHTML = `<div class="t">未知條碼（請在電腦端指定藥品）</div><div class="m">${esc(source)} · ${esc(res.code)}</div>`;
+    }
+    $("#list").prepend(li);
+  } catch (e) { beep(false); stat(false, "無法連到伺服器"); }
+}
+
+$("#live").addEventListener("click", async () => {
+  if (stopCam) { stopCam(); stopCam = null; $("#video").classList.remove("show"); $("#live").textContent = "即時相機掃描"; return; }
+  try {
+    $("#video").classList.add("show");
+    stopCam = await startCamera($("#video"), code => send(code, "相機"));
+    $("#live").textContent = "停止相機";
+  } catch (e) { $("#video").classList.remove("show"); $("#camNote").textContent = "無法開啟相機：" + e.message; }
+});
+$("#photo").addEventListener("change", async e => {
+  const f = e.target.files[0]; e.target.value = ""; if (!f) return;
+  $("#camNote").textContent = "辨識中…";
+  try {
+    const found = await detectFile(f);
+    $("#camNote").textContent = found.length ? `辨識到 ${found.length} 個條碼` : "找不到條碼：請靠近、對焦、避免反光後重拍";
+    if (!found.length) beep(false);
+    for (const r of found) await send(r.code, "照片");
+  } catch (err) { $("#camNote").textContent = "辨識失敗：" + err.message; }
+});
+$("#manual").addEventListener("submit", e => { e.preventDefault(); const v = $("#code").value.trim(); if (v) { send(v, "手動"); $("#code").value = ""; } });
+attachKeyboardWedge(code => send(code, "條碼槍"));
+
+if (!canLiveCamera()) { $("#live").disabled = true; $("#httpWarn").hidden = false; }
+ping(); setInterval(ping, 15000);
+</script>
+</body>
+</html>

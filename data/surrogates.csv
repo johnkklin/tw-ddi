@@ -1,0 +1,6 @@
+ingredient,surrogate,note
+# 人工替代藥對照表（優先於 ATC 前五碼規則）。請由臨床藥師審核後再加入，行首 # 為註解。
+# ingredient：台灣藥品成分學名（英文）；surrogate：在美國上市、用來代替查詢的藥（英文學名）
+# 範例（預設停用）：ATC 規則會把 mosapride 對到 A03FA 的 metoclopramide（D2 拮抗），
+# 但 mosapride 是 5-HT4 agonist，機轉上 prucalopride 可能更接近：
+# mosapride,prucalopride,5-HT4 agonist，機轉較接近；CYP3A4 代謝
